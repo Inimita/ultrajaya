@@ -1,23 +1,25 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, Search } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
+import { can } from "@/lib/auth/permissions";
 import foundationStyles from "@/components/foundation.module.css";
 import {
   INITIAL_BATCHES,
   INITIAL_MRP_SUMMARY,
   INITIAL_PRODUCTION_ORDERS,
-  INITIAL_PRODUCTION_TASKS,
   PRODUCT_CATALOG,
   PRODUKSI_TABS,
-  buildSummaryDataset,
   computeBatchTotalCost,
   computeBatchUnitHpp,
   formatNumberId,
   formatQuantityWithUnit,
   formatRupiahCompact,
   formatRupiahFull,
+  mapProductionOrderFromApi,
+  mapProductionBatchFromApi,
+  mapMrpRequirementFromApi,
   type BatchStatus,
   type GudangHppViewOption,
   type HppAuditStatus,
@@ -28,6 +30,8 @@ import {
   type ProductionBatchRecord,
   type ProductionOrderRecord,
   type ProductionOrderStatus,
+  type ProductionTaskItem,
+  type SummarySeriesDataset,
   type ProduksiTab,
   type StorageState,
 } from "./data";
@@ -100,6 +104,185 @@ function actionLabelForBatch(batch: ProductionBatchRecord): string {
   }
 }
 
+type OrderBahanDetail = {
+  bahan_id: string;
+  jumlah: number;
+  satuan: string;
+  nama_bahan?: string;
+};
+
+type OrderBahanRecord = {
+  id: string;
+  noPermintaan: string;
+  tanggalDibutuhkan: string;
+  noPerintahProduksi: string;
+  departemen: string;
+  alasan: string;
+  prioritas: string;
+  status: string;
+  details: OrderBahanDetail[];
+};
+
+function mapOrderBahanRecord(raw: unknown, index: number): OrderBahanRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  const noPermintaan = String(item.no_permintaan ?? item.noPermintaan ?? item.nomor_fpbb ?? "").trim();
+  if (!noPermintaan) return null;
+  const detailRows = item.details ?? item.detail ?? item.items;
+  const details: OrderBahanDetail[] = Array.isArray(detailRows)
+    ? detailRows.map((entry) => {
+        const detail = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
+        return {
+          bahan_id: String(detail.bahan_id ?? detail.material_id ?? detail.id_bahan ?? ""),
+          jumlah: Number(detail.jumlah ?? detail.quantity ?? detail.qty ?? 0) || 0,
+          satuan: String(detail.satuan ?? detail.unit ?? "-"),
+          nama_bahan: String(detail.nama_bahan ?? detail.material_name ?? detail.name ?? ""),
+        };
+      })
+    : [];
+  return {
+    id: String(item.id ?? item.id_permintaan ?? noPermintaan ?? index),
+    noPermintaan,
+    tanggalDibutuhkan: String(item.tanggal_dibutuhkan ?? item.tanggalDibutuhkan ?? "-"),
+    noPerintahProduksi: String(item.no_perintah_produksi ?? item.noPerintahProduksi ?? "-"),
+    departemen: String(item.departemen ?? "-"),
+    alasan: String(item.alasan ?? "-"),
+    prioritas: String(item.prioritas ?? "Normal"),
+    status: String(item.status ?? item.status_permintaan ?? "Menunggu Verifikasi Gudang"),
+    details,
+  };
+}
+
+function localDateValue(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function parseProductionDate(label: string): Date | null {
+  if (!label || label === "-") return null;
+  const parsed = new Date(label);
+  if (!Number.isNaN(parsed.getTime())) return parsed;
+  const match = label.match(/^(\d{1,2})\s+([A-Za-z\u00C0-\u024F]+)\s+(\d{4})$/);
+  if (!match) return null;
+  const months: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, mei: 4, may: 4, jun: 5, jul: 6, agu: 7, aug: 7, sep: 8, okt: 9, oct: 9, nov: 10, des: 11, dec: 11 };
+  const month = months[match[2].slice(0, 3).toLowerCase()];
+  if (month === undefined) return null;
+  return new Date(Number(match[3]), month, Number(match[1]));
+}
+
+function buildLiveSummaryDataset(
+  period: PeriodOption,
+  product: ProductFilterOption,
+  orders: ProductionOrderRecord[],
+  batches: ProductionBatchRecord[],
+): SummarySeriesDataset {
+  const periodDays = period === "7d" ? 7 : period === "30d" ? 30 : 90;
+  const periodLabel = period === "7d" ? "7 hari terakhir" : period === "30d" ? "30 hari terakhir" : "90 hari terakhir";
+  const productLabel = product === "ALL"
+    ? "Semua produk"
+    : PRODUCT_CATALOG.find((entry) => entry.id === product)?.shortName ?? product;
+  const labels = period === "7d"
+    ? ["Periode 1", "Periode 2", "Periode 3", "Periode 4"]
+    : period === "30d"
+      ? ["Pekan 1", "Pekan 2", "Pekan 3", "Pekan 4"]
+      : ["Rentang 1", "Rentang 2", "Rentang 3", "Rentang 4"];
+  const points = labels.map((label) => ({ label, targetKarton: 0, actualKarton: 0 }));
+  const now = new Date();
+  const start = new Date(now.getTime() - periodDays * 24 * 60 * 60 * 1000);
+  const bucketFor = (label: string): number | null => {
+    const date = parseProductionDate(label);
+    if (!date || date < start || date > now) return null;
+    return Math.min(3, Math.floor(((date.getTime() - start.getTime()) / (periodDays * 24 * 60 * 60 * 1000)) * 4));
+  };
+  for (const order of orders) {
+    if (product !== "ALL" && order.productId !== product) continue;
+    const bucket = bucketFor(order.scheduleDateLabel);
+    if (bucket !== null) points[bucket].targetKarton += order.plannedQty;
+  }
+  for (const batch of batches) {
+    if (product !== "ALL" && batch.productId !== product) continue;
+    const bucket = bucketFor(batch.dateLabel);
+    if (bucket !== null) points[bucket].actualKarton += batch.actualQty;
+  }
+  const targetTotal = points.reduce((sum, point) => sum + point.targetKarton, 0);
+  const actualTotal = points.reduce((sum, point) => sum + point.actualKarton, 0);
+  const maxValue = Math.max(100, ...points.flatMap((point) => [point.targetKarton, point.actualKarton]));
+  const step = Math.max(1, Math.ceil(maxValue / 4 / 100) * 100);
+  const yMax = step * 4;
+  return {
+    period,
+    periodLabel,
+    product,
+    productLabel,
+    unit: "karton",
+    targetTotal,
+    actualTotal,
+    yMax,
+    yTicks: [0, step, step * 2, step * 3, step * 4],
+    points,
+  };
+}
+
+function buildLiveProductionTasks(
+  orders: ProductionOrderRecord[],
+  batches: ProductionBatchRecord[],
+): ProductionTaskItem[] {
+  const orderTasks: ProductionTaskItem[] = orders.flatMap((order) => {
+    if (order.status === "Kekurangan bahan" || order.status === "Menunggu bahan (FPBB)") {
+      return [{
+        id: `order-${order.id}`,
+        task: "Tinjau kebutuhan bahan baku",
+        reference: order.number,
+        referenceType: "order",
+        stage: "Perencanaan / MRP",
+        status: order.status === "Kekurangan bahan" ? "Perlu ditinjau" : "Sedang berjalan",
+        actionLabel: order.status === "Kekurangan bahan" ? "Tinjau order" : "Lihat FPBB",
+        targetTab: "perencanaan",
+        targetSubView: "orders",
+        ownerRole: "PPIC / Gudang",
+        description: order.planningNote,
+      }];
+    }
+    if (order.status === "Siap dirilis") {
+      return [{
+        id: `order-release-${order.id}`,
+        task: "Rilis order ke produksi",
+        reference: order.number,
+        referenceType: "order",
+        stage: "Persiapan produksi",
+        status: "Perlu ditinjau",
+        actionLabel: "Rilis order",
+        targetTab: "perencanaan",
+        targetSubView: "orders",
+        ownerRole: "PPIC / Plant Manager",
+        description: order.planningNote,
+      }];
+    }
+    return [];
+  });
+  const batchTasks: ProductionTaskItem[] = batches.flatMap((batch) => {
+    if (batch.nextAction === "NONE") return [];
+    const isRecord = batch.nextAction === "CATAT_HASIL";
+    const isQc = batch.nextAction === "TINJAU_UJI";
+    return [{
+      id: `batch-${batch.id}`,
+      task: isRecord ? "Catat hasil produksi" : isQc ? "Tinjau hasil uji QC" : "Rilis batch QC",
+      reference: batch.batchNumber,
+      referenceType: "batch",
+      stage: isRecord ? "Produksi" : "Quality Control",
+      status: isRecord ? "Sedang berjalan" : "Menunggu QC",
+      actionLabel: isRecord ? "Catat hasil" : isQc ? "Tinjau QC" : "Rilis batch",
+      targetTab: "batch",
+      ownerRole: isRecord ? "Operator Produksi" : "QC / QA",
+      description: batch.holdReason ?? batch.productName,
+    }];
+  });
+  return [...orderTasks, ...batchTasks];
+}
+
 export function ProduksiView({
   user,
   initialTab,
@@ -125,18 +308,155 @@ export function ProduksiView({
     useState<ProductFilterOption>("ALL");
 
   // Shared domain records across all 4 tabs
-  const [orders, setOrders] = useState<ProductionOrderRecord[]>(() => [
-    ...INITIAL_PRODUCTION_ORDERS,
-  ]);
-  const [mrpItems, setMrpItems] = useState<MrpRequirementItem[]>(() => [
-    ...INITIAL_MRP_SUMMARY,
-  ]);
-  const [batches, setBatches] = useState<ProductionBatchRecord[]>(() => [
-    ...INITIAL_BATCHES,
-  ]);
-  const [recordedExtraByProduct, setRecordedExtraByProduct] = useState<
-    Partial<Record<Exclude<ProductFilterOption, "ALL">, number>>
-  >({});
+  const [orders, setOrders] = useState<ProductionOrderRecord[]>(() => [...INITIAL_PRODUCTION_ORDERS]);
+  const [ordersUsingFallback, setOrdersUsingFallback] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+
+    async function fetchProductionOrders() {
+      try {
+        const response = await fetch("/api/backend/produksi/orders", {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+
+        if (!response.ok) {
+          throw new Error(
+            `Gagal mengambil Order Produksi: HTTP ${response.status}`,
+          );
+        }
+
+        const result = await response.json();
+
+        if (!Array.isArray(result.data)) {
+          throw new Error("Format response Order Produksi dari BE tidak valid.");
+        }
+
+        const mappedOrders = result.data
+          .map(mapProductionOrderFromApi)
+          .filter(
+            (order: ProductionOrderRecord | null): order is ProductionOrderRecord =>
+              order !== null,
+          );
+
+        if (!cancelled) {
+          setOrders(mappedOrders);
+          setOrdersUsingFallback(false);
+        }
+      } catch (error) {
+        console.error("Fetch Production Orders Error:", error);
+        if (!cancelled) setOrdersUsingFallback(true);
+      }
+    }
+
+    fetchProductionOrders();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const [mrpItems, setMrpItems] = useState<MrpRequirementItem[]>(() => [...INITIAL_MRP_SUMMARY]);
+  const [mrpUsingFallback, setMrpUsingFallback] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+
+    async function fetchMrpSummary() {
+      try {
+        const response = await fetch("/api/backend/produksi/mrp", {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+
+        if (!response.ok) {
+          throw new Error(`Gagal mengambil ringkasan MRP: HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        if (!Array.isArray(result.data)) {
+          throw new Error("Format response MRP dari BE tidak valid.");
+        }
+
+        const mappedItems = result.data.map(mapMrpRequirementFromApi);
+        if (!cancelled) {
+          setMrpItems(mappedItems);
+          setMrpUsingFallback(false);
+        }
+      } catch (error) {
+        console.error("Fetch Production MRP Error:", error);
+        if (!cancelled) setMrpUsingFallback(true);
+      }
+    }
+
+    fetchMrpSummary();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const [batches, setBatches] = useState<ProductionBatchRecord[]>(() => [...INITIAL_BATCHES]);
+  const [batchesUsingFallback, setBatchesUsingFallback] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+
+    async function fetchProductionBatches() {
+      try {
+        const response = await fetch("/api/backend/produksi/batches", {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+
+        if (!response.ok) {
+          throw new Error(
+            `Gagal mengambil Batch Produksi: HTTP ${response.status}`,
+          );
+        }
+
+        const result = await response.json();
+
+console.log("Response Batch Produksi dari BE:", result);
+
+if (!Array.isArray(result.data)) {
+  throw new Error("Format response Batch Produksi dari BE tidak valid.");
+}
+
+const mappedBatches = result.data
+  .map((item: unknown) => {
+    const mapped = mapProductionBatchFromApi(item);
+
+    if (!mapped) {
+      console.warn("Batch gagal dipetakan:", item);
+    }
+
+    return mapped;
+  })
+  .filter(
+    (batch: ProductionBatchRecord | null): batch is ProductionBatchRecord =>
+      batch !== null,
+  );
+
+console.log("Hasil mapping Batch Produksi:", mappedBatches);
+
+        if (!cancelled) {
+          setBatches(mappedBatches);
+          setBatchesUsingFallback(false);
+        }
+      } catch (error) {
+        console.error("Fetch Production Batches Error:", error);
+        if (!cancelled) setBatchesUsingFallback(true);
+      }
+    }
+
+    fetchProductionBatches();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
 
   // Search & filters per tab
   const [orderSearch, setOrderSearch] = useState("");
@@ -164,6 +484,191 @@ export function ProduksiView({
   const [selectedHppBatchId, setSelectedHppBatchId] = useState<string | null>(
     null,
   );
+  const [orderBahanItems, setOrderBahanItems] = useState<OrderBahanRecord[]>([]);
+  const [orderBahanTotal, setOrderBahanTotal] = useState(0);
+  const [orderBahanNextCursor, setOrderBahanNextCursor] = useState<string | null>(null);
+  const [orderBahanLoading, setOrderBahanLoading] = useState(false);
+  const [orderBahanError, setOrderBahanError] = useState("");
+  const [orderBahanFormOpen, setOrderBahanFormOpen] = useState(false);
+  const [orderBahanSubmitting, setOrderBahanSubmitting] = useState(false);
+  const [orderBahanSubmitError, setOrderBahanSubmitError] = useState("");
+  const [orderBahanForm, setOrderBahanForm] = useState({
+    tanggal_dibutuhkan: localDateValue(),
+    no_perintah_produksi: "",
+    departemen: "Produksi",
+    alasan: "",
+    prioritas: "Normal",
+    details: [{ bahan_id: "", jumlah: "", satuan: "kg" }],
+  });
+  const canCreateOrderBahan = can(user, "ppic:manage");
+  const selectableMrpItems = mrpItems.filter((material) => material.materialId.trim().length > 0);
+
+  const fetchOrderBahan = useCallback(async (cursor?: string, append = false) => {
+    setOrderBahanLoading(true);
+    setOrderBahanError("");
+    try {
+      const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      const response = await fetch(`/api/backend/produksi/order-bahan${query}`, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || `Gagal mengambil Order Bahan (HTTP ${response.status})`);
+      const page = result.data;
+      const rawItems = Array.isArray(page?.items) ? page.items : Array.isArray(page) ? page : [];
+      const mapped = rawItems.map(mapOrderBahanRecord).filter((entry: OrderBahanRecord | null): entry is OrderBahanRecord => entry !== null);
+      setOrderBahanItems((previous) => append ? [...previous, ...mapped] : mapped);
+      setOrderBahanTotal(Number(page?.total ?? mapped.length) || 0);
+      setOrderBahanNextCursor(page?.nextCursor ? String(page.nextCursor) : null);
+    } catch (error) {
+      console.error("Fetch Order Bahan Error:", error);
+      setOrderBahanError(error instanceof Error ? error.message : "Gagal memuat daftar Order Bahan.");
+    } finally {
+      setOrderBahanLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchOrderBahan();
+  }, [fetchOrderBahan]);
+
+  function updateOrderBahanDetail(index: number, patch: Partial<(typeof orderBahanForm.details)[number]>) {
+    setOrderBahanForm((current) => ({
+      ...current,
+      details: current.details.map((detail, detailIndex) => detailIndex === index ? { ...detail, ...patch } : detail),
+    }));
+  }
+
+
+async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
+  event.preventDefault();
+
+  if (!canCreateOrderBahan) return;
+
+  if (mrpUsingFallback || selectableMrpItems.length === 0) {
+    setOrderBahanSubmitError(
+      "Data bahan MRP dari backend belum tersedia. Permintaan belum dapat dikirim."
+    );
+    return;
+  }
+
+  setOrderBahanSubmitError("");
+
+  const details = orderBahanForm.details.map((detail) => {
+    const bahanId = Number(detail.bahan_id);
+    const jumlah = Number(detail.jumlah);
+
+    const material = selectableMrpItems.find(
+      (entry) => Number(entry.materialId) === bahanId
+    );
+
+    return {
+      bahan_id: bahanId,
+      jumlah,
+      satuan: material?.unit ?? detail.satuan,
+    };
+  });
+
+  if (
+    details.length === 0 ||
+    details.some(
+      (detail) =>
+        !Number.isInteger(detail.bahan_id) ||
+        detail.bahan_id <= 0 ||
+        !Number.isFinite(detail.jumlah) ||
+        detail.jumlah <= 0
+    )
+  ) {
+    setOrderBahanSubmitError(
+      "Pilih bahan dan isi jumlah lebih besar dari 0 untuk setiap baris."
+    );
+    return;
+  }
+
+  setOrderBahanSubmitting(true);
+
+  try {
+    const payload = {
+      tanggal_dibutuhkan: orderBahanForm.tanggal_dibutuhkan,
+      no_perintah_produksi:
+        orderBahanForm.no_perintah_produksi.trim() || null,
+      departemen: orderBahanForm.departemen.trim() || "Produksi",
+      alasan: orderBahanForm.alasan.trim() || null,
+      prioritas: orderBahanForm.prioritas,
+      details,
+    };
+
+    console.log("CREATE FPBB PAYLOAD:", payload);
+
+    const response = await fetch(
+      "/api/backend/produksi/order-bahan",
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      }
+    );
+
+    const responseText = await response.text();
+
+    let result: any = {};
+
+    try {
+      result = responseText ? JSON.parse(responseText) : {};
+    } catch {
+      throw new Error(
+        `Response BE bukan JSON. HTTP ${response.status}: ${responseText}`
+      );
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        result.message ||
+          `Gagal membuat Order Bahan (HTTP ${response.status})`
+      );
+    }
+
+    setOrderBahanForm({
+      tanggal_dibutuhkan: localDateValue(),
+      no_perintah_produksi: "",
+      departemen: "Produksi",
+      alasan: "",
+      prioritas: "Normal",
+      details: [
+        { bahan_id: "", jumlah: "", satuan: "kg" },
+      ],
+    });
+
+    setOrderBahanFormOpen(false);
+
+    await fetchOrderBahan();
+
+    const created =
+      result.data?.no_permintaan ??
+      result.data?.nomor_fpbb;
+
+    window.alert(
+      created
+        ? `Order Bahan berhasil dibuat. Nomor FPBB: ${created}`
+        : "Order Bahan berhasil dibuat."
+    );
+  } catch (error) {
+    console.error("Create Order Bahan Error:", error);
+
+    setOrderBahanSubmitError(
+      error instanceof Error
+        ? error.message
+        : "Terjadi kesalahan saat membuat Order Bahan."
+    );
+  } finally {
+    setOrderBahanSubmitting(false);
+  }
+}
+
 
   const activeTabMeta =
     PRODUKSI_TABS.find((t) => t.key === activeTab) ?? PRODUKSI_TABS[0];
@@ -249,305 +754,594 @@ export function ProduksiView({
   }
 
   // Workflow Mutations
-  function handleReviewMaterials(orderId: string, note: string) {
-    const targetOrder = orders.find((o) => o.id === orderId);
-    setOrders((prev) =>
-      prev.map((ord) =>
-        ord.id === orderId
-          ? {
-              ...ord,
-              status: "Menunggu bahan (FPBB)",
-              planningNote:
-                note ||
-                "Kebutuhan kekurangan bahan telah ditinjau; FPBB diajukan ke Gudang RM.",
-            }
-          : ord,
-      ),
-    );
-    if (targetOrder) {
-      setMrpItems((prev) =>
-        prev.map((item) =>
-          item.affectedOrderNumbers.includes(targetOrder.number) &&
-          item.shortageQty > 0
-            ? { ...item, status: "FPBB diajukan" }
-            : item,
+  async function handleReviewMaterials(orderId: string, note: string) {
+    const targetOrder = orders.find((order) => order.id === orderId);
+    if (!targetOrder) {
+      window.alert("Order tidak ditemukan di FE.");
+      return;
+    }
+
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/orders/${encodeURIComponent(orderId)}/review`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            planning_note: note,
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message || `Gagal meninjau bahan (HTTP ${response.status})`,
+        );
+      }
+
+      const updatedOrder = result.data
+        ? mapProductionOrderFromApi(result.data)
+        : null;
+
+      setOrders((prev) =>
+        prev.map((order) =>
+          order.id === orderId
+            ? updatedOrder ?? {
+                ...order,
+                status: "Menunggu bahan (FPBB)",
+                planningNote: note,
+              }
+            : order,
         ),
       );
-    }
-  }
 
-  function handleReleaseOrder(orderId: string) {
-    const targetOrder = orders.find((o) => o.id === orderId);
-    if (!targetOrder) return;
-    const newBatchNumber =
-      targetOrder.linkedBatchNumber ??
-      `BATCH-261116-0${batches.length + 1}`;
+      window.alert("Review kebutuhan bahan berhasil disimpan ke BE.");
+    } catch (error) {
+      console.error("Review Production Order Error:", error);
 
-    setOrders((prev) =>
-      prev.map((ord) =>
-        ord.id === orderId
-          ? {
-              ...ord,
-              status: "Dirilis ke produksi",
-              linkedBatchNumber: newBatchNumber,
-              planningNote: `Order telah dirilis ke ${ord.productionLine} dengan nomor batch ${newBatchNumber}.`,
-            }
-          : ord,
-      ),
-    );
-
-    if (!batches.some((b) => b.batchNumber === newBatchNumber)) {
-      const productMeta = PRODUCT_CATALOG.find(
-        (p) => p.id === targetOrder.productId,
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat meninjau kebutuhan bahan.",
       );
-      const stdHpp = productMeta?.standardHppPerUnit ?? 45_000;
-      const estTotalCost = targetOrder.plannedQty * stdHpp;
-      const newBatch: ProductionBatchRecord = {
-        id: `batch-${newBatchNumber.toLowerCase()}`,
-        batchNumber: newBatchNumber,
-        orderNumber: targetOrder.number,
-        productId: targetOrder.productId,
-        productName: targetOrder.productName,
-        productionLine: targetOrder.productionLine,
-        dateLabel: targetOrder.scheduleDateLabel,
-        shiftLabel: targetOrder.shiftLabel,
-        plannedQty: targetOrder.plannedQty,
-        actualQty: targetOrder.plannedQty,
-        rejectQty: 0,
-        unit: "karton",
-        status: "Dalam Proses",
-        nextAction: "CATAT_HASIL",
-        uhtTempCelsius: "138,0°C · Setup awal",
-        phLevel: "6,65 (Target standar)",
-        microbiologyResult: "Menunggu sampel in-line",
-        sealIntegrityResult: "Kalibrasi mesin kemas aseptik selesai",
-        timeline: [
-          {
-            key: "inspeksi",
-            title: "Inspeksi & Persiapan Bahan",
-            state: "completed",
-            timestampLabel: `${targetOrder.scheduleDateLabel} · Awal shift`,
-            actorLabel: "Operator Produksi",
-            resultSummary:
-              "Bahan baku dan kemasan dari Gudang Bandung RM telah disiapkan sesuai BOM.",
-          },
-          {
-            key: "uht",
-            title: "UHT & Pengemasan",
-            state: "current",
-            timestampLabel: "Sedang berlangsung",
-            actorLabel: `Operator ${targetOrder.productionLine}`,
-            resultSummary:
-              "Order baru dirilis; proses sterilisasi UHT dan pengemasan sedang berjalan.",
-          },
-          {
-            key: "qc",
-            title: "Uji Batch & Rilis QC",
-            state: "upcoming",
-            timestampLabel: "Menunggu penyelesaian pengemasan",
-            actorLabel: "Tim QC / QA Lab",
-            resultSummary: "Menunggu pencatatan hasil produksi.",
-          },
-        ],
-        qcReleaseState: "Menunggu QC",
-        storageState: "Belum di gudang",
-        inventorySyncState: "Menunggu konfirmasi",
-        asrsZone: "Zona A-01 (High-Bay)",
-        asrsLocation: `ASRS-A01-R1${batches.length + 1} (Terjadwal)`,
-        storedQty: 0,
-        materialCost: Math.round(estTotalCost * 0.72),
-        laborCost: Math.round(estTotalCost * 0.12),
-        overheadCost: Math.round(estTotalCost * 0.16),
-        standardHppPerUnit: stdHpp,
-        hppAuditStatus: "Menunggu penyelesaian batch",
-        hppJournalRef: `JRN-HPP-261116-0${batches.length + 1}`,
-        hppControllerNote:
-          "Batch baru dirilis dari Perencanaan; akumulasi biaya WIP sedang berjalan.",
-      };
-      setBatches((prev) => [newBatch, ...prev]);
     }
   }
 
-  function handleRecordProductionResult(
+  async function handleReleaseOrder(orderId: string) {
+    const targetOrder = orders.find((order) => order.id === orderId);
+    if (!targetOrder) return;
+
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/orders/${encodeURIComponent(orderId)}/rilis`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message || `Gagal merilis order (HTTP ${response.status})`,
+        );
+      }
+
+      const releasedOrder = result.data;
+
+      if (!releasedOrder?.linked_batch_number) {
+        throw new Error(
+          "Order berhasil diproses, tetapi BE belum mengembalikan nomor batch.",
+        );
+      }
+
+      setOrders((prev) =>
+        prev.map((order) =>
+          order.id === orderId
+            ? {
+                ...order,
+                status:
+                  releasedOrder.status_order ?? "Dirilis ke produksi",
+                linkedBatchNumber: releasedOrder.linked_batch_number,
+                planningNote:
+                  releasedOrder.planning_note ?? order.planningNote,
+              }
+            : order,
+        ),
+      );
+
+      // Nomor batch dan record batch hanya dibuat oleh BE. FE hanya mengambil ulang hasilnya.
+      try {
+        const batchResponse = await fetch("/api/backend/produksi/batches", {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (batchResponse.ok) {
+          const batchResult = await batchResponse.json();
+          if (Array.isArray(batchResult.data)) {
+            const mappedBatches = batchResult.data
+              .map(mapProductionBatchFromApi)
+              .filter((batch: ProductionBatchRecord | null): batch is ProductionBatchRecord => batch !== null);
+            setBatches(mappedBatches);
+            setBatchesUsingFallback(false);
+          }
+        }
+      } catch (refreshError) {
+        console.error("Refresh batches after order release failed:", refreshError);
+      }
+
+      window.alert(
+        `Order berhasil dirilis dengan nomor batch ${releasedOrder.linked_batch_number}.`,
+      );
+    } catch (error) {
+      console.error("Release Production Order Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat merilis order.",
+      );
+    }
+  }
+
+  async function handleRecordProductionResult(
     batchId: string,
     actualQty: number,
     rejectQty: number,
     processNote: string,
   ) {
     const target = batches.find((b) => b.id === batchId);
-    if (target) {
-      const delta = actualQty - target.actualQty;
-      if (delta !== 0) {
-        setRecordedExtraByProduct((prev) => ({
-          ...prev,
-          [target.productId]: (prev[target.productId] ?? 0) + delta,
-        }));
-      }
+
+    if (!target) {
+      window.alert("Batch tidak ditemukan.");
+      return;
     }
 
-    setBatches((prev) =>
-      prev.map((batch) => {
-        if (batch.id !== batchId) return batch;
-        return {
-          ...batch,
-          actualQty,
-          rejectQty,
-          status: "Menunggu QC",
-          nextAction: "TINJAU_UJI",
-          hppAuditStatus: "Perlu tinjauan HPP",
-          timeline: batch.timeline.map((step) => {
-            if (step.key === "uht") {
-              return {
-                ...step,
-                state: "completed",
-                timestampLabel: "16 Nov 2026 · Baru dicatat",
-                resultSummary: `${processNote || "Proses UHT & pengemasan selesai."} Output: ${formatNumberId(actualQty)} karton layak, ${formatNumberId(rejectQty)} karton reject.`,
-              };
-            }
-            if (step.key === "qc") {
-              return {
-                ...step,
-                state: "current",
-                timestampLabel: "Menunggu tinjauan hasil uji QC",
-                resultSummary:
-                  "Sampel akhir batch telah diserahkan ke laboratorium QC untuk verifikasi parameter mutu.",
-              };
-            }
-            return step;
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/hasil`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            actual_qty: actualQty,
+            reject_qty: rejectQty,
+            process_note: processNote,
           }),
-        };
-      }),
-    );
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ||
+            `Gagal mencatat hasil produksi (HTTP ${response.status})`,
+        );
+      }
+
+      const refreshResponse = await fetch(
+        "/api/backend/produksi/batches",
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(
+          "Hasil produksi tersimpan, tetapi gagal memuat ulang data batch.",
+        );
+      }
+
+      const refreshResult = await refreshResponse.json();
+
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error("Format data batch dari BE tidak valid.");
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (batch: ProductionBatchRecord | null): batch is ProductionBatchRecord =>
+            batch !== null,
+        );
+
+      setBatches(updatedBatches);
+
+      window.alert("Hasil produksi berhasil dicatat.");
+    } catch (error) {
+      console.error("Record Production Result Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat mencatat hasil produksi.",
+      );
+    }
   }
 
-  function handleReviewQcTests(batchId: string, qcNote: string) {
-    setBatches((prev) =>
-      prev.map((batch) => {
-        if (batch.id !== batchId) return batch;
-        return {
-          ...batch,
-          status: "Menunggu QC",
-          nextAction: "RILIS_BATCH",
-          timeline: batch.timeline.map((step) =>
-            step.key === "qc"
-              ? {
-                  ...step,
-                  state: "current",
-                  timestampLabel: "16 Nov 2026 · Hasil uji terverifikasi",
-                  resultSummary: `${qcNote || "Seluruh parameter uji laboratorium memenuhi standar SNI."} Siap keputusan Rilis Batch.`,
-                }
-              : step,
-          ),
-        };
-      }),
-    );
+  async function handleReviewQcTests(batchId: string, qcNote: string) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/qc`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            action: "review",
+            qc_note: qcNote,
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ||
+            `Gagal menyimpan tinjauan QC (HTTP ${response.status})`,
+        );
+      }
+
+      const refreshResponse = await fetch(
+        "/api/backend/produksi/batches",
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(
+          "Tinjauan QC tersimpan, tetapi gagal memuat ulang data batch.",
+        );
+      }
+
+      const refreshResult = await refreshResponse.json();
+
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error("Format data batch dari BE tidak valid.");
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (batch: ProductionBatchRecord | null): batch is ProductionBatchRecord =>
+            batch !== null,
+        )
+        .map((batch: ProductionBatchRecord) =>
+          batch.id === batchId ? { ...batch, nextAction: "RILIS_BATCH" as const } : batch,
+        );
+
+      setBatches(updatedBatches);
+
+      window.alert("Catatan tinjauan QC berhasil disimpan. Status batch tetap Menunggu QC sampai QC memilih Rilis atau Tahan.");
+    } catch (error) {
+      console.error("Review QC Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat menyimpan tinjauan QC.",
+      );
+    }
   }
 
-  function handleReleaseBatch(batchId: string) {
-    setBatches((prev) =>
-      prev.map((batch) => {
-        if (batch.id !== batchId) return batch;
-        const cleanRack = batch.asrsLocation.replace(/\s*\(.*\)$/, "");
-        return {
-          ...batch,
-          status: "Dirilis QC",
-          nextAction: "NONE",
-          qcReleaseState: "Dirilis QC",
-          storageState: "Siap disimpan",
-          inventorySyncState: "Menunggu konfirmasi",
-          asrsLocation: cleanRack,
-          storedQty: batch.actualQty,
-          fgReceiptRef: batch.fgReceiptRef ?? `FG-RCV-${batch.batchNumber.slice(-9)}`,
-          hppAuditStatus:
-            batch.hppAuditStatus === "Menunggu penyelesaian batch"
-              ? "Perlu tinjauan HPP"
-              : batch.hppAuditStatus,
-          timeline: batch.timeline.map((step) =>
-            step.key === "qc"
-              ? {
-                  ...step,
-                  state: "completed",
-                  timestampLabel: "16 Nov 2026 · Dirilis QC",
-                  resultSummary:
-                    "Status Released ditetapkan oleh QC. Batch siap dikonfirmasi penyimpanannya di Gudang AS/RS.",
-                }
-              : step,
-          ),
-        };
-      }),
-    );
+  async function handleReleaseBatch(batchId: string) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/qc`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            action: "rilis",
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ||
+            `Gagal merilis batch (HTTP ${response.status})`,
+        );
+      }
+
+      const refreshResponse = await fetch(
+        "/api/backend/produksi/batches",
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(
+          "Batch berhasil dirilis, tetapi gagal memuat ulang data.",
+        );
+      }
+
+      const refreshResult = await refreshResponse.json();
+
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error("Format data batch dari BE tidak valid.");
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (batch: ProductionBatchRecord | null): batch is ProductionBatchRecord =>
+            batch !== null,
+        );
+
+      setBatches(updatedBatches);
+
+      window.alert("Batch berhasil dirilis oleh QC.");
+    } catch (error) {
+      console.error("Release Batch Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat merilis batch.",
+      );
+    }
   }
 
-  function handleHoldBatch(batchId: string, holdReason: string) {
-    setBatches((prev) =>
-      prev.map((batch) => {
-        if (batch.id !== batchId) return batch;
-        return {
-          ...batch,
-          status: "Ditahan",
-          nextAction: "NONE",
-          holdReason,
-          holdZone: "Area Karantina Blok K-02",
-          qcReleaseState: "Ditahan",
-          storageState: "Karantina QC",
-          inventorySyncState: "Ditangguhkan",
-          asrsLocation: "KARANTINA-K02",
-          storedQty: 0,
-          timeline: batch.timeline.map((step) =>
-            step.key === "qc"
-              ? {
-                  ...step,
-                  state: "held",
-                  timestampLabel: "16 Nov 2026 · Ditetapkan Hold",
-                  resultSummary: `Batch ditahan (Hold): ${holdReason}`,
-                }
-              : step,
-          ),
-        };
-      }),
-    );
+  async function handleHoldBatch(batchId: string, holdReason: string) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/qc`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            action: "tahan",
+            hold_reason: holdReason,
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ||
+            `Gagal menahan batch (HTTP ${response.status})`,
+        );
+      }
+
+      const refreshResponse = await fetch(
+        "/api/backend/produksi/batches",
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(
+          "Batch berhasil ditahan, tetapi gagal memuat ulang data.",
+        );
+      }
+
+      const refreshResult = await refreshResponse.json();
+
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error("Format data batch dari BE tidak valid.");
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (batch: ProductionBatchRecord | null): batch is ProductionBatchRecord =>
+            batch !== null,
+        );
+
+      setBatches(updatedBatches);
+
+      window.alert("Batch berhasil ditahan oleh QC.");
+    } catch (error) {
+      console.error("Hold Batch Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat menahan batch.",
+      );
+    }
   }
 
-  function handleConfirmStorage(batchId: string, asrsLocation: string) {
-    setBatches((prev) =>
-      prev.map((batch) =>
-        batch.id === batchId
-          ? {
-              ...batch,
-              asrsLocation,
-              storedQty: batch.actualQty,
-              storageState: "Tersimpan di AS/RS",
-              inventorySyncState: "Tersinkron ke Stok",
-              fgReceiptRef:
-                batch.fgReceiptRef ?? `FG-RCV-${batch.batchNumber.slice(-9)}`,
-            }
-          : batch,
-      ),
-    );
+  async function handleConfirmStorage(
+    batchId: string,
+    asrsLocation: string,
+  ) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/gudang`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            asrs_location: asrsLocation,
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message || "Gagal mengonfirmasi penyimpanan batch.",
+        );
+      }
+
+      const refreshResponse = await fetch(
+        "/api/backend/produksi/batches",
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(
+          "Penyimpanan berhasil, tetapi data batch gagal diperbarui. Silakan refresh halaman.",
+        );
+      }
+
+      const refreshResult = await refreshResponse.json();
+
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error(
+          "Penyimpanan berhasil, tetapi format data batch dari BE tidak valid.",
+        );
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (
+            batch: ProductionBatchRecord | null,
+          ): batch is ProductionBatchRecord => batch !== null,
+        );
+
+      setBatches(updatedBatches);
+
+      window.alert("Konfirmasi penyimpanan batch berhasil.");
+    } catch (error) {
+      console.error("Confirm Storage Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat mengonfirmasi penyimpanan.",
+      );
+    }
   }
 
-  function handleReviewHpp(batchId: string, controllerNote: string) {
-    setBatches((prev) =>
-      prev.map((batch) =>
-        batch.id === batchId
-          ? {
-              ...batch,
-              hppAuditStatus: "Terverifikasi Audit",
-              hppControllerNote:
-                controllerNote ||
-                "Perhitungan HPP dan alokasi biaya telah ditinjau serta disahkan oleh Akuntan Biaya / Financial Controller.",
-            }
-          : batch,
-      ),
-    );
+  async function handleReviewHpp(
+    batchId: string,
+    controllerNote: string,
+  ) {
+    const targetBatch = batches.find((batch) => batch.id === batchId);
+    if (!targetBatch || targetBatch.actualQty <= 0) {
+      window.alert("HPP belum dapat ditinjau karena kuantitas aktual batch belum tercatat.");
+      return;
+    }
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/hpp`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            controller_note:
+              controllerNote ||
+              "Perhitungan HPP dan alokasi biaya telah ditinjau serta disahkan oleh Akuntan Biaya / Financial Controller.",
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ||
+            `Gagal melakukan review HPP (HTTP ${response.status})`,
+        );
+      }
+
+      const refreshResponse = await fetch(
+        "/api/backend/produksi/batches",
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(
+          "Review HPP berhasil, tetapi gagal memuat ulang data batch.",
+        );
+      }
+
+      const refreshResult = await refreshResponse.json();
+
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error(
+          "Review HPP berhasil, tetapi format data batch dari BE tidak valid.",
+        );
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (
+            batch: ProductionBatchRecord | null,
+          ): batch is ProductionBatchRecord => batch !== null,
+        );
+
+      setBatches(updatedBatches);
+
+      window.alert("Review HPP berhasil disimpan.");
+    } catch (error) {
+      console.error("Review HPP Error:", error);
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat melakukan review HPP.",
+      );
+    }
   }
 
   // Computed datasets & filtered lists
-  const summaryDataset = buildSummaryDataset(
+  const summaryDataset = buildLiveSummaryDataset(
     period,
     productFilter,
-    recordedExtraByProduct,
+    orders,
+    batches,
   );
+  const productionTasks = buildLiveProductionTasks(orders, batches);
 
   const waitingQcBatchesForSummary = batches.filter(
     (b) =>
@@ -723,6 +1517,11 @@ export function ProduksiView({
         aria-labelledby={`produksi-tab-${activeTab}`}
         className={styles.page}
       >
+        {/* {(ordersUsingFallback || mrpUsingFallback || batchesUsingFallback || orders.some((entry) => entry.isDemoFallback) || mrpItems.some((entry) => entry.isDemoFallback) || batches.some((entry) => entry.isDemoFallback)) && (
+          // <div className={styles.drawerNotice} role="status">
+          //   Data contoh sementara sedang digunakan untuk modul yang belum berhasil dimuat dari backend. Data ini bukan data transaksi aktual.
+          // </div>
+        )} */}
         {/* ================= TAB 1: RINGKASAN ================= */}
         {activeTab === "ringkasan" && (
           <>
@@ -909,7 +1708,9 @@ export function ProduksiView({
                     </tr>
                   </thead>
                   <tbody>
-                    {INITIAL_PRODUCTION_TASKS.map((task) => {
+                    {productionTasks.length === 0 ? (
+                      <tr><td colSpan={5} className={styles.emptyRow}>Belum ada tugas yang perlu ditindaklanjuti dari data backend.</td></tr>
+                    ) : productionTasks.map((task) => {
                       const handleTaskOpen = () => {
                         if (task.referenceType === "order") {
                           openOrderRecord(task.reference, true);
@@ -1005,7 +1806,7 @@ export function ProduksiView({
                   {shortageOrders.length} order
                 </strong>
                 <span className={styles.kpiSub}>
-                  Perlu tinjauan kebutuhan bahan &amp; FPBB
+                  Perlu tinjauan kebutuhan bahan & FPBB
                 </span>
               </article>
             </div>
@@ -1167,7 +1968,7 @@ export function ProduksiView({
                       <tr>
                         <th scope="col">No. Order</th>
                         <th scope="col">Produk</th>
-                        <th scope="col">Jadwal &amp; Lini</th>
+                        <th scope="col">Jadwal & Lini</th>
                         <th scope="col">Kuantitas Rencana</th>
                         <th scope="col">Kesiapan Bahan</th>
                         <th scope="col">Status</th>
@@ -1261,7 +2062,7 @@ export function ProduksiView({
                     <thead>
                       <tr>
                         <th scope="col">Kode MPS</th>
-                        <th scope="col">Tanggal &amp; Shift</th>
+                        <th scope="col">Tanggal & Shift</th>
                         <th scope="col">Lini Produksi</th>
                         <th scope="col">Produk</th>
                         <th scope="col">Target MPS</th>
@@ -1333,7 +2134,7 @@ export function ProduksiView({
                   <table>
                     <thead>
                       <tr>
-                        <th scope="col">Kode &amp; Bahan Baku</th>
+                        <th scope="col">Kode & Bahan Baku</th>
                         <th scope="col">Kebutuhan Total</th>
                         <th scope="col">Stok Tersedia</th>
                         <th scope="col">Kekurangan (Shortage)</th>
@@ -1439,6 +2240,100 @@ export function ProduksiView({
                 </div>
               )}
             </section>
+
+            <section className={styles.card}>
+              <div className={styles.cardHeader}>
+                <div className={styles.cardTitleGroup}>
+                  <h2 className={styles.cardTitle}>Order Bahan / FPBB</h2>
+                  <span className={styles.unitBadge}>{orderBahanTotal} permintaan</span>
+                </div>
+                {canCreateOrderBahan && (
+                  <button type="button" className={styles.primaryButton} disabled={mrpUsingFallback || selectableMrpItems.length === 0} title={mrpUsingFallback ? "Menunggu data bahan dari backend MRP" : undefined} onClick={() => { setOrderBahanSubmitError(""); setOrderBahanFormOpen((open) => !open); }}>
+                    {orderBahanFormOpen ? "Tutup Form" : "Buat Order Bahan"}
+                  </button>
+                )}
+              </div>
+
+              {orderBahanFormOpen && canCreateOrderBahan && (
+                <form className={styles.orderBahanSection} onSubmit={submitOrderBahan}>
+                  <div className={styles.orderBahanFormCard}>
+                    <div className={styles.orderBahanFormGrid}>
+                      <label className={styles.orderBahanField}>Tanggal Dibutuhkan
+                        <input type="date" required value={orderBahanForm.tanggal_dibutuhkan} onChange={(event) => setOrderBahanForm((current) => ({ ...current, tanggal_dibutuhkan: event.target.value }))} />
+                      </label>
+                      <label className={styles.orderBahanField}>No. Perintah Produksi
+                        <input required value={orderBahanForm.no_perintah_produksi} onChange={(event) => setOrderBahanForm((current) => ({ ...current, no_perintah_produksi: event.target.value }))} placeholder="Contoh: PRD-2612-001" />
+                      </label>
+                      <label className={styles.orderBahanField}>Departemen
+                        <input required value={orderBahanForm.departemen} onChange={(event) => setOrderBahanForm((current) => ({ ...current, departemen: event.target.value }))} />
+                      </label>
+                      <label className={styles.orderBahanField}>Prioritas
+                        <input required value={orderBahanForm.prioritas} onChange={(event) => setOrderBahanForm((current) => ({ ...current, prioritas: event.target.value }))} placeholder="Contoh: Normal" />
+                      </label>
+                      <label className={`${styles.orderBahanField} ${styles.orderBahanWide}`}>Alasan Permintaan
+                        <textarea required rows={2} value={orderBahanForm.alasan} onChange={(event) => setOrderBahanForm((current) => ({ ...current, alasan: event.target.value }))} placeholder="Jelaskan kebutuhan bahan untuk produksi" />
+                      </label>
+                    </div>
+                    <div className={styles.orderBahanDetailHeader}>
+                      <strong>Rincian Bahan</strong>
+                      <button type="button" className={styles.secondaryButton} onClick={() => setOrderBahanForm((current) => ({ ...current, details: [...current.details, { bahan_id: "", jumlah: "", satuan: "kg" }] }))}>Tambah Bahan</button>
+                    </div>
+                    {(mrpUsingFallback || selectableMrpItems.length === 0) && <p className={styles.orderBahanError}>Data bahan MRP dari backend belum tersedia. Pembuatan dinonaktifkan agar ID bahan contoh tidak terkirim.</p>}
+                    <div className={styles.orderBahanDetailList}>
+                      {orderBahanForm.details.map((detail, index) => {
+                        const selectedMaterial = mrpItems.find((material) => material.materialId === detail.bahan_id);
+                        return (
+                          <div className={styles.orderBahanDetailRow} key={`order-bahan-detail-${index}`}>
+                            <label className={styles.orderBahanField}>Bahan
+                              <select required value={detail.bahan_id} onChange={(event) => {
+                                const material = mrpItems.find((entry) => entry.materialId === event.target.value);
+                                updateOrderBahanDetail(index, { bahan_id: event.target.value, satuan: material?.unit ?? "kg" });
+                              }}>
+                                <option value="">Pilih bahan dari MRP</option>
+                                {selectableMrpItems.map((material) => <option key={material.materialId} value={material.materialId}>{material.code} · {material.name}</option>)}
+                              </select>
+                            </label>
+                            <label className={styles.orderBahanField}>Jumlah
+                              <input type="number" min="0.01" step="any" required value={detail.jumlah} onChange={(event) => updateOrderBahanDetail(index, { jumlah: event.target.value })} placeholder="0" />
+                            </label>
+                            <div className={styles.orderBahanUnit}>Satuan<strong>{selectedMaterial?.unit ?? detail.satuan}</strong></div>
+                            <button type="button" className={styles.dangerButton} disabled={orderBahanForm.details.length === 1} onClick={() => setOrderBahanForm((current) => ({ ...current, details: current.details.filter((_, detailIndex) => detailIndex !== index) }))}>Hapus</button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {orderBahanSubmitError && <p className={styles.orderBahanError} role="alert">{orderBahanSubmitError}</p>}
+                    <div className={styles.drawerActions}>
+                      <button type="button" className={styles.secondaryButton} onClick={() => setOrderBahanFormOpen(false)}>Batal</button>
+                      <button type="submit" className={styles.primaryButton} disabled={orderBahanSubmitting || mrpUsingFallback || selectableMrpItems.length === 0}>{orderBahanSubmitting ? "Menyimpan..." : "Kirim Permintaan"}</button>
+                    </div>
+                  </div>
+                </form>
+              )}
+
+              {orderBahanError && <p className={styles.orderBahanError} role="alert">{orderBahanError}</p>}
+              <div className={styles.tableWrap} role="region" tabIndex={0} aria-label="Daftar Order Bahan dan FPBB">
+                <table>
+                  <thead><tr><th>No. FPBB</th><th>Tanggal Dibutuhkan</th><th>No. Perintah Produksi</th><th>Departemen</th><th>Rincian</th><th>Prioritas</th><th>Status</th></tr></thead>
+                  <tbody>
+                    {orderBahanItems.length === 0 ? (
+                      <tr><td colSpan={7} className={styles.emptyRow}>{orderBahanLoading ? "Memuat daftar Order Bahan..." : "Belum ada permintaan bahan."}</td></tr>
+                    ) : orderBahanItems.map((request) => (
+                      <tr key={request.id}>
+                        <td className={styles.tabular}><strong>{request.noPermintaan}</strong></td>
+                        <td>{request.tanggalDibutuhkan}</td>
+                        <td>{request.noPerintahProduksi}</td>
+                        <td>{request.departemen}</td>
+                        <td>{request.details.length ? request.details.map((detail, index) => <span className={styles.cellSub} key={`${request.id}-${index}`}>{detail.nama_bahan || detail.bahan_id}: {formatNumberId(detail.jumlah)} {detail.satuan}</span>) : "-"}</td>
+                        <td>{request.prioritas}</td>
+                        <td><span className={`${styles.pill} ${request.status === "Disetujui" || request.status === "Selesai" ? styles.pillSuccess : request.status.toLowerCase().includes("tolak") ? styles.pillDanger : styles.pillWarning}`}>{request.status}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {orderBahanNextCursor && <div className={styles.drawerActions}><button type="button" className={styles.secondaryButton} disabled={orderBahanLoading} onClick={() => void fetchOrderBahan(orderBahanNextCursor, true)}>{orderBahanLoading ? "Memuat..." : "Muat Lebih Banyak"}</button></div>}
+            </section>
           </>
         )}
 
@@ -1452,7 +2347,7 @@ export function ProduksiView({
                   {batches.filter((b) => b.status === "Dalam Proses").length}
                 </strong>
                 <span className={styles.kpiSub}>
-                  Pengolahan UHT &amp; pengemasan aseptik aktif
+                  Pengolahan UHT & pengemasan aseptik aktif
                 </span>
               </article>
 
@@ -1481,7 +2376,7 @@ export function ProduksiView({
               <section className={styles.card}>
                 <div className={styles.cardHeader}>
                   <h2 className={styles.cardTitle}>
-                    Ringkasan Status Batch &amp; Tahapan Produksi
+                    Ringkasan Status Batch & Tahapan Produksi
                   </h2>
                 </div>
                 <BatchStageBreakdownVisual batches={batches} />
@@ -1490,7 +2385,7 @@ export function ProduksiView({
               <section className={styles.card}>
                 <div className={styles.cardHeader}>
                   <h2 className={styles.cardTitle}>
-                    Perhatian QC &amp; Penahanan Batch
+                    Perhatian QC & Penahanan Batch
                   </h2>
                 </div>
                 <div className={styles.drawerStack}>
@@ -1736,7 +2631,7 @@ export function ProduksiView({
 
                   <article className={styles.kpiCard}>
                     <span className={styles.kpiLabel}>
-                      Tersimpan &amp; Tersinkron di AS/RS
+                      Tersimpan & Tersinkron di AS/RS
                     </span>
                     <strong className={styles.kpiValue}>
                       {
@@ -1826,7 +2721,7 @@ export function ProduksiView({
                 <section className={styles.card}>
                   <div className={styles.cardHeader}>
                     <h2 className={styles.cardTitle}>
-                      Daftar Batch Gudang AS/RS &amp; Sinkronisasi Persediaan
+                      Daftar Batch Gudang AS/RS & Sinkronisasi Persediaan
                     </h2>
                     <div className={styles.headerControls}>
                       <label className={styles.searchBox}>
@@ -2069,7 +2964,7 @@ export function ProduksiView({
                   <section className={styles.card}>
                     <div className={styles.cardHeader}>
                       <h2 className={styles.cardTitle}>
-                        Antrean Tinjauan HPP &amp; Audit Biaya
+                        Antrean Tinjauan HPP & Audit Biaya
                       </h2>
                     </div>
                     <ul className={styles.followUpList}>
@@ -2107,7 +3002,7 @@ export function ProduksiView({
                 <section className={styles.card}>
                   <div className={styles.cardHeader}>
                     <h2 className={styles.cardTitle}>
-                      Tabel Perhitungan HPP per Batch &amp; Status Audit
+                      Tabel Perhitungan HPP per Batch & Status Audit
                     </h2>
                     <div className={styles.headerControls}>
                       <label className={styles.searchBox}>
@@ -2160,7 +3055,7 @@ export function ProduksiView({
                       <thead>
                         <tr>
                           <th scope="col">No. Batch</th>
-                          <th scope="col">Produk &amp; Output</th>
+                          <th scope="col">Produk & Output</th>
                           <th scope="col">Biaya Bahan Baku</th>
                           <th scope="col">Tenaga Kerja</th>
                           <th scope="col">Overhead Pabrik</th>

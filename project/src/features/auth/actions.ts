@@ -4,6 +4,7 @@ import { sessionCookie } from "@/lib/auth/session";
 import { safeDestination } from "@/lib/auth/redirect";
 import { loginSchema, roleSchema } from "@/shared/contracts/auth";
 import { DEMO_PASSWORD, DEMO_USERS, demoUser } from "@/lib/demo/users";
+import { cookies } from "next/headers";
 export interface LoginState {
   error?: string;
   fieldErrors?: { email?: string[]; password?: string[] };
@@ -38,7 +39,27 @@ export async function switchDemoRole(form: FormData) {
   await session.save();
   redirect("/dashboard");
 }
+
 export async function signOut() {
+  try {
+    const cookieStore = await cookies();
+
+    const cookieHeader = cookieStore
+      .getAll()
+      .map((cookie) => `${cookie.name}=${cookie.value}`)
+      .join("; ");
+
+    await fetch("http://localhost:3001/api/auth/logout", {
+      method: "POST",
+      headers: {
+        cookie: cookieHeader,
+      },
+      cache: "no-store",
+    });
+  } catch (error) {
+    console.error("Logout Backend Error:", error);
+  }
+
   (await sessionCookie()).destroy();
   redirect("/login");
 }

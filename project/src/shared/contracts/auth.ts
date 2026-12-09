@@ -27,8 +27,8 @@ export interface User {
   role: Role;
   active: boolean;
   assignments: CycleAssignment[];
-  createdAt: string;
-  updatedAt: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 export type Actor = Pick<User, "id" | "role" | "assignments">;
 export const loginSchema = z.object({

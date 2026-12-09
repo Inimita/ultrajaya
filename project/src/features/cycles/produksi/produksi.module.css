@@ -1,3 +1,4 @@
+
 .page {
   display: flex;
   flex-direction: column;
@@ -48,7 +49,6 @@
   font-weight: 700;
 }
 
-/* Shape indicator (underline) via pseudo-element so selection is never color-only */
 .tabButton[aria-selected="true"]::after {
   content: "";
   position: absolute;
@@ -465,7 +465,6 @@
   flex-shrink: 0;
 }
 
-/* Responsive table container */
 .tableWrap {
   overflow-x: auto;
   max-width: 100%;
@@ -626,7 +625,7 @@
   background: #0057eb;
 }
 
-/* Material Readiness Bars (Kesiapan Bahan) */
+/* Material Readiness Bars */
 .readinessSummaryCounts {
   display: flex;
   align-items: center;
@@ -755,7 +754,7 @@
   margin: 0;
 }
 
-/* Cost Breakdown Visual (HPP) */
+/* Cost Breakdown Visual */
 .costBreakdownWrap {
   display: flex;
   flex-direction: column;
@@ -1087,5 +1086,123 @@
 
   .metaGrid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Order Bahan / FPBB */
+.orderBahanSection {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.orderBahanFormCard {
+  border: 1px solid #cbdaf0;
+  border-radius: 10px;
+  padding: 18px;
+  background: #f8fbff;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.orderBahanFormGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.orderBahanField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #081e50;
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.orderBahanField input,
+.orderBahanField select,
+.orderBahanField textarea {
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid #b7c8e6;
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: #fff;
+  color: #081e50;
+  font: inherit;
+  font-weight: 400;
+}
+
+.orderBahanField textarea {
+  resize: vertical;
+}
+
+.orderBahanWide {
+  grid-column: 1 / -1;
+}
+
+.orderBahanDetailHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: #081e50;
+}
+
+.orderBahanDetailList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.orderBahanDetailRow {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(120px, 1fr) minmax(70px, .5fr) auto;
+  align-items: end;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #dce6f7;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.orderBahanUnit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 40px;
+  color: #52627e;
+  font-size: 12px;
+}
+
+.orderBahanUnit strong {
+  color: #081e50;
+  font-size: 14px;
+}
+
+.orderBahanError {
+  color: #9e1c2e;
+  background: #fff5f5;
+  border: 1px solid #f1c3c8;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0;
+}
+
+@media (max-width: 700px) {
+  .orderBahanFormGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .orderBahanWide {
+    grid-column: auto;
+  }
+
+  .orderBahanDetailRow {
+    grid-template-columns: 1fr 1fr;
   }
 }

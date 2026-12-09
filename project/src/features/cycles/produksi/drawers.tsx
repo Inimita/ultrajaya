@@ -983,7 +983,10 @@ export function HppBatchDrawer({
   if (!batch) return null;
 
   const canReviewHpp = can(user, "production_costs:review");
-  const isReviewable = batch.hppAuditStatus === "Perlu tinjauan HPP";
+  const isReviewable =
+    batch.hppAuditStatus === "Perlu tinjauan HPP" && batch.actualQty > 0;
+  const missingProductionResult =
+    batch.hppAuditStatus === "Perlu tinjauan HPP" && batch.actualQty <= 0;
 
   const totalCost = computeBatchTotalCost(batch);
   const unitHpp = computeBatchUnitHpp(batch);
@@ -1054,17 +1057,17 @@ export function HppBatchDrawer({
             <tbody>
               <tr>
                 <td>Biaya Bahan Baku &amp; Kemasan</td>
-                <td>{Math.round((batch.materialCost / totalCost) * 100)}%</td>
+                <td>{totalCost > 0 ? Math.round((batch.materialCost / totalCost) * 100) : 0}%</td>
                 <td>{formatRupiahFull(batch.materialCost)}</td>
               </tr>
               <tr>
                 <td>Biaya Tenaga Kerja Langsung</td>
-                <td>{Math.round((batch.laborCost / totalCost) * 100)}%</td>
+                <td>{totalCost > 0 ? Math.round((batch.laborCost / totalCost) * 100) : 0}%</td>
                 <td>{formatRupiahFull(batch.laborCost)}</td>
               </tr>
               <tr>
                 <td>Biaya Overhead Pabrik (UHT, CIP, AS/RS)</td>
-                <td>{Math.round((batch.overheadCost / totalCost) * 100)}%</td>
+                <td>{totalCost > 0 ? Math.round((batch.overheadCost / totalCost) * 100) : 0}%</td>
                 <td>{formatRupiahFull(batch.overheadCost)}</td>
               </tr>
               <tr>
@@ -1084,6 +1087,12 @@ export function HppBatchDrawer({
             <strong>Catatan Evaluasi Biaya:</strong> {batch.hppControllerNote}
           </p>
         </div>
+
+        {missingProductionResult && (
+          <div className={styles.drawerNotice} role="status">
+            HPP belum dapat ditinjau karena hasil produksi batch belum tercatat. Catat kuantitas aktual terlebih dahulu.
+          </div>
+        )}
 
         {isReviewable ? (
           <div className={styles.drawerSection}>

@@ -1,4 +1,6 @@
+
 "use client";
+
 import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -7,26 +9,49 @@ import {
   House,
   FileText,
   Settings,
+  Receipt,
   ChevronDown,
   Menu,
   X,
   LogOut,
 } from "lucide-react";
+
 import type { User } from "@/shared/contracts/auth";
 import { can } from "@/lib/auth/permissions";
 import { CYCLES } from "@/shared/cycles";
+import { ROLE_LABELS } from "@/shared/contracts/auth";
 import { Brand } from "./brand";
-import { ROLE_LABELS, ROLES } from "@/shared/contracts/auth";
-import { useDemo } from "@/lib/demo/provider";
-import { switchDemoRole } from "@/features/auth/actions";
 import { signOut } from "@/features/auth/actions";
 import styles from "./foundation.module.css";
 
-function Navigation({ user, close }: { user: User; close?: () => void }) {
+function Navigation({
+  user,
+  close,
+}: {
+  user: User;
+  close?: () => void;
+}) {
   const path = usePathname();
+
   const items = [
-    { path: "/dashboard", label: "Dashboard", icon: House, visible: true },
-    { path: "/reports", label: "Laporan", icon: FileText, visible: true },
+    {
+      path: "/dashboard",
+      label: "Dashboard",
+      icon: House,
+      visible: true,
+    },
+    {
+      path: "/reports",
+      label: "Laporan",
+      icon: FileText,
+      visible: true,
+    },
+    {
+      path: "/tax",
+      label: "Pajak",
+      icon: Receipt,
+      visible: true,
+    },
     {
       path: "/settings",
       label: "Pengaturan",
@@ -34,11 +59,13 @@ function Navigation({ user, close }: { user: User; close?: () => void }) {
       visible: can(user, "users:manage"),
     },
   ];
+
   return (
     <>
       <div className={styles.brand}>
         <Brand />
       </div>
+
       <nav className={styles.navigation} aria-label="Navigasi utama">
         {items
           .filter((item) => item.visible)
@@ -49,7 +76,8 @@ function Navigation({ user, close }: { user: User; close?: () => void }) {
               onClick={close}
               aria-current={
                 path.startsWith(item.path) ||
-                (item.path === "/dashboard" && path.startsWith("/cycles/"))
+                (item.path === "/dashboard" &&
+                  path.startsWith("/cycles/"))
                   ? "page"
                   : undefined
               }
@@ -62,6 +90,7 @@ function Navigation({ user, close }: { user: User; close?: () => void }) {
     </>
   );
 }
+
 export function AppShell({
   user,
   children,
@@ -71,32 +100,21 @@ export function AppShell({
 }) {
   const [open, setOpen] = useState(false);
   const path = usePathname();
-  const activeCycle = CYCLES.find((cycle) => path.startsWith(cycle.path));
-  const { user: currentUser } = useDemo();
-  user = currentUser;
+
+  const activeCycle = CYCLES.find((cycle) =>
+    path.startsWith(cycle.path),
+  );
+
   const role = ROLE_LABELS[user.role];
+
   return (
     <div className={styles.shell}>
       <aside className={styles.sidebar}>
         <Navigation user={user} />
       </aside>
+
       <div className={styles.workspace}>
         <header className={styles.topbar}>
-          <form action={switchDemoRole} className="demo-role-switch">
-            <label htmlFor="demo-role">Peran</label>
-            <select
-              id="demo-role"
-              name="role"
-              value={user.role}
-              onChange={(e) => e.currentTarget.form?.requestSubmit()}
-            >
-              {ROLES.map((r) => (
-                <option key={r} value={r}>
-                  {ROLE_LABELS[r]}
-                </option>
-              ))}
-            </select>
-          </form>
           <Dialog.Root open={open} onOpenChange={setOpen}>
             <Dialog.Trigger
               className={`icon-button ${styles.mobileMenu}`}
@@ -104,30 +122,47 @@ export function AppShell({
             >
               <Menu size={24} />
             </Dialog.Trigger>
+
             <Dialog.Portal>
               <Dialog.Overlay className="dialog-overlay" />
+
               <Dialog.Content className={styles.mobileSidebar}>
-                <Dialog.Title className="sr-only">Navigasi utama</Dialog.Title>
+                <Dialog.Title className="sr-only">
+                  Navigasi utama
+                </Dialog.Title>
+
                 <Dialog.Description className="sr-only">
-                  Dashboard, Laporan, dan Pengaturan.
+                  Dashboard, Laporan, Pajak, dan Pengaturan.
                 </Dialog.Description>
+
                 <Dialog.Close
                   className={`icon-button ${styles.close}`}
                   aria-label="Tutup navigasi"
                 >
                   <X size={22} />
                 </Dialog.Close>
-                <Navigation user={user} close={() => setOpen(false)} />
+
+                <Navigation
+                  user={user}
+                  close={() => setOpen(false)}
+                />
               </Dialog.Content>
             </Dialog.Portal>
           </Dialog.Root>
+
           {activeCycle && (
-            <nav className={styles.breadcrumb} aria-label="Breadcrumb">
+            <nav
+              className={styles.breadcrumb}
+              aria-label="Breadcrumb"
+            >
               <Link href="/dashboard">Dashboard</Link>
               <span aria-hidden>/</span>
-              <span aria-current="page">{activeCycle.title}</span>
+              <span aria-current="page">
+                {activeCycle.title}
+              </span>
             </nav>
           )}
+
           <details
             className={styles.userMenu}
             onKeyDown={(e) => {
@@ -138,13 +173,17 @@ export function AppShell({
             }}
           >
             <summary>
-              <span className={styles.avatar}>{role.charAt(0)}</span>
+              <span className={styles.avatar}>
+                {role.charAt(0)}
+              </span>
               <span>{role}</span>
               <ChevronDown size={23} aria-hidden />
             </summary>
+
             <div className={styles.userPopover}>
               <strong>{user.name}</strong>
               <p>{user.email}</p>
+
               <form action={signOut}>
                 <button type="submit">
                   <LogOut size={18} aria-hidden />
@@ -154,6 +193,7 @@ export function AppShell({
             </div>
           </details>
         </header>
+
         <main id="main-content" className={styles.main}>
           {children}
         </main>

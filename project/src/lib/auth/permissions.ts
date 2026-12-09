@@ -133,6 +133,12 @@ export const DUTY_CATALOG = [
     roles: OPS,
   },
   {
+    key: "ppic:manage",
+    cycle: "produksi",
+    label: "Buat permintaan Order Bahan / FPBB",
+    roles: OPS,
+  },
+  {
     key: "batches:write",
     cycle: "produksi",
     label: "Proses batch produksi",
