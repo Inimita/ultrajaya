@@ -141,6 +141,7 @@ export function ProductionOrderDetailDrawer({
   user,
   onReviewMaterials,
   onReleaseOrder,
+  onConfirmMaterials,
   onOpenBatch,
 }: {
   order: ProductionOrderRecord | null;
@@ -149,6 +150,7 @@ export function ProductionOrderDetailDrawer({
   onReviewMaterials: (orderId: string, note: string) => void;
   onReleaseOrder: (orderId: string) => void;
   onOpenBatch: (batchNumber: string) => void;
+  onConfirmMaterials: (orderId: string) => void;
 }) {
   const [reviewNote, setReviewNote] = useState(
     "Kebutuhan kekurangan bahan telah diverifikasi; pengajuan FPBB diteruskan ke Gudang RM & Purchasing.",
@@ -156,8 +158,8 @@ export function ProductionOrderDetailDrawer({
 
   if (!order) return null;
 
-  const canReviewMaterials = can(user, "production_orders:write");
-  const canReleaseOrder = can(user, "production_orders:write");
+const canReviewMaterials = can(user, "ppic:manage");
+const canReleaseOrder = can(user, "production_orders:write");
 
   const hasShortage = order.materials.some((m) => m.shortQty > 0);
 
@@ -365,18 +367,41 @@ export function ProductionOrderDetailDrawer({
           </>
         )}
 
-        {(order.status === "Dirilis ke produksi" ||
-          order.status === "Menunggu bahan (FPBB)") && (
-          <div className={styles.drawerActions}>
-            <button
-              type="button"
-              className={styles.secondaryButton}
-              onClick={() => onOpenChange(false)}
-            >
-              Tutup
-            </button>
-          </div>
-        )}
+{order.status === "Menunggu bahan (FPBB)" && (
+  <div className={styles.drawerActions}>
+    <button
+      type="button"
+      className={styles.secondaryButton}
+      onClick={() => onOpenChange(false)}
+    >
+      Tutup
+    </button>
+
+    <button
+      type="button"
+      className={styles.primaryButton}
+      disabled={!can(user, "ppic:manage")}
+      onClick={() => {
+        onConfirmMaterials(order.id);
+        onOpenChange(false);
+      }}
+    >
+      Konfirmasi Ketersediaan Bahan
+    </button>
+  </div>
+)}
+
+{order.status === "Dirilis ke produksi" && (
+  <div className={styles.drawerActions}>
+    <button
+      type="button"
+      className={styles.secondaryButton}
+      onClick={() => onOpenChange(false)}
+    >
+      Tutup
+    </button>
+  </div>
+)}
       </div>
     </DrawerShell>
   );
