@@ -889,8 +889,8 @@ export function mapProductionOrderFromApi(
       "-",
 
     scheduleDateLabel:
-      periode ??
       formatApiDate(tanggalOrder) ??
+      periode ??
       fallback?.scheduleDateLabel ??
       "-",
 
@@ -1621,10 +1621,17 @@ export function mapProductionBatchFromApi(
     "status_persetujuan",
   );
 
+  const hasRecordedCosts = relationExists(costsRaw);
+  const actualQuantity = readNumberOrFallback(
+    item,
+    ["actual_quantity", "actual_qty"],
+    fallback?.actualQty ?? 0,
+  );
+
   const hppAuditStatus: HppAuditStatus =
     hppStatusRaw === "Terverifikasi Audit"
       ? "Terverifikasi Audit"
-      : relationExists(hppRaw)
+      : actualQuantity > 0 && (hasRecordedCosts || relationExists(hppRaw))
         ? "Perlu tinjauan HPP"
         : "Menunggu penyelesaian batch";
 
@@ -1729,11 +1736,7 @@ export function mapProductionBatchFromApi(
       fallback?.plannedQty ??
       0,
 
-    actualQty: readNumberOrFallback(
-      item,
-      ["actual_quantity", "actual_qty"],
-      fallback?.actualQty ?? 0,
-    ),
+    actualQty: actualQuantity,
 
     rejectQty:
       readNumber(item, "reject_qty", "reject_quantity") ??

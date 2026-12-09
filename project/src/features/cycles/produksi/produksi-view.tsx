@@ -1557,6 +1557,54 @@ if (!releasedOrder?.linked_batch_number) {
     }
   }
 
+  async function handleSaveHppCosts(
+    batchId: string,
+    costs: { material_cost: number; labor_cost: number; overhead_cost: number },
+  ) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/hpp/biaya`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(costs),
+        },
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.message || "Gagal menyimpan komponen biaya HPP.");
+      }
+
+      const refreshResponse = await fetch("/api/backend/produksi/batches", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!refreshResponse.ok) {
+        throw new Error("Biaya tersimpan, tetapi data batch gagal dimuat ulang.");
+      }
+      const refreshResult = await refreshResponse.json();
+      if (!Array.isArray(refreshResult.data)) {
+        throw new Error("Format data batch dari BE tidak valid.");
+      }
+
+      const updatedBatches = refreshResult.data
+        .map(mapProductionBatchFromApi)
+        .filter(
+          (batch: ProductionBatchRecord | null): batch is ProductionBatchRecord =>
+            batch !== null,
+        );
+      setBatches(updatedBatches);
+      window.alert("Komponen biaya HPP berhasil disimpan. HPP siap ditinjau Finance.");
+    } catch (error) {
+      console.error("Save HPP Costs Error:", error);
+      window.alert(
+        error instanceof Error ? error.message : "Gagal menyimpan komponen biaya HPP.",
+      );
+    }
+  }
+
   async function handleReviewHpp(
     batchId: string,
     controllerNote: string,
@@ -3674,6 +3722,7 @@ if (!releasedOrder?.linked_batch_number) {
         }}
         user={user}
         onReviewHpp={handleReviewHpp}
+        onSaveHppCosts={handleSaveHppCosts}
       />
     </section>
   );
