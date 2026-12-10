@@ -1,21 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Search } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
 import foundationStyles from "@/components/foundation.module.css";
 import {
-  INITIAL_GOODS_RECEIPTS,
-  INITIAL_PURCHASE_ORDERS,
-  INITIAL_PURCHASE_REQUESTS,
-  INITIAL_RFQS,
-  INITIAL_SUPPLIERS,
-  INITIAL_VENDOR_INVOICES,
-  PENGELUARAN_PERIOD_DATASETS,
   PENGELUARAN_TABS,
   PURCHASING_DOC_OPTIONS,
-  SUMMARY_FOLLOW_UPS,
-  TODAY_TASK_QUEUE,
   actionLabelForPo,
   actionLabelForReceipt,
   actionLabelForRequest,
@@ -28,16 +19,18 @@ import {
   type GoodsReceiptRecord,
   type PayablesDateOption,
   type PengeluaranTab,
-  type PeriodOption,
+  type PengeluaranPeriodDataset,
   type PoStatus,
   type PurchaseOrderRecord,
   type PurchaseRequestRecord,
+  type SupplierRecord,
   type PurchasingDocType,
   type QcStatus,
   type RequestPriority,
   type RequestStatus,
   type RfqRecord,
   type RfqStatus,
+  type AgingBucketKey,
   type VendorInvoiceRecord,
   type VendorInvoiceStatus,
 } from "./data";
@@ -66,7 +59,27 @@ import {
   TaskStatusPill,
   VendorInvoiceStatusPill,
 } from "./drawers";
+import {
+  apiDate,
+  apiId,
+  apiRows,
+  dateLabel,
+  pengeluaranApi,
+  recordArray,
+  recordNumber,
+  recordObject,
+  recordText,
+} from "./pengeluaran-api";
 import styles from "./pengeluaran.module.css";
+
+function reportMutationError(error: unknown) {
+  const message = error instanceof Error ? error.message : "Transaksi gagal diproses.";
+  if (typeof window !== "undefined") window.alert(message);
+}
+
+function reloadAuthoritativeData() {
+  if (typeof window !== "undefined") window.location.reload();
+}
 
 function normalizeTab(raw?: string): PengeluaranTab {
   if (raw === "pembelian" || raw === "penerimaan" || raw === "utang") {
@@ -94,7 +107,6 @@ export function PengeluaranView({
   const [activeTab, setActiveTab] = useState<PengeluaranTab>(() =>
     normalizeTab(initialTab),
   );
-  const [period, setPeriod] = useState<PeriodOption>("30d");
   const [payablesDate, setPayablesDate] =
     useState<PayablesDateOption>("2026-11-16");
 
@@ -122,20 +134,16 @@ export function PengeluaranView({
   >("ALL");
 
   // Domain state
-  const [requests, setRequests] = useState<PurchaseRequestRecord[]>(() => [
-    ...INITIAL_PURCHASE_REQUESTS,
-  ]);
-  const [rfqs, setRfqs] = useState<RfqRecord[]>(() => [...INITIAL_RFQS]);
-  const [orders, setOrders] = useState<PurchaseOrderRecord[]>(() => [
-    ...INITIAL_PURCHASE_ORDERS,
-  ]);
-  const [receipts, setReceipts] = useState<GoodsReceiptRecord[]>(() => [
-    ...INITIAL_GOODS_RECEIPTS,
-  ]);
-  const [invoices, setInvoices] = useState<VendorInvoiceRecord[]>(() => [
-    ...INITIAL_VENDOR_INVOICES,
-  ]);
-  const [extraPaidThisSession, setExtraPaidThisSession] = useState(0);
+  const [requests, setRequests] = useState<PurchaseRequestRecord[]>([]);
+  const [rfqs, setRfqs] = useState<RfqRecord[]>([]);
+  const [orders, setOrders] = useState<PurchaseOrderRecord[]>([]);
+  const [receipts, setReceipts] = useState<GoodsReceiptRecord[]>([]);
+  const [invoices, setInvoices] = useState<VendorInvoiceRecord[]>([]);
+  const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
+  const [materials, setMaterials] = useState<Array<{ id: string; name: string; unit: "L" | "kg" | "pcs"; availableStock: number; minimumStock: number }>>([]);
+  const [paymentRecords, setPaymentRecords] = useState<Array<{ tanggal_pembayaran?: unknown; jumlah_pembayaran?: unknown }>>([]);
+  const [dataLoading, setDataLoading] = useState(true);
+  const [dataError, setDataError] = useState<string | null>(null);
 
   // Drawer open states
   const [suppliersOpen, setSuppliersOpen] = useState(false);
@@ -158,6 +166,254 @@ export function PengeluaranView({
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(
     null,
   );
+
+  useEffect(() => {
+    let active = true;
+    async function loadFromBackend() {
+      setDataLoading(true);
+      setDataError(null);
+      try {
+        const [fpbbResult, rfqResult, poResult, receiptResult, invoiceResult, supplierResult, payableResult, materialResult, paymentResult] = await Promise.all([
+          pengeluaranApi.fpbb(), pengeluaranApi.rfq(), pengeluaranApi.po(),
+          pengeluaranApi.receipts(), pengeluaranApi.invoices(),
+          pengeluaranApi.pemasok(), pengeluaranApi.payables(), pengeluaranApi.bahan(), pengeluaranApi.payments(),
+        ]);
+        const [fpbbDetails, rfqDetails, poDetails, receiptDetails, invoiceDetails] = await Promise.all([
+          Promise.all(apiRows(fpbbResult).map((r) => pengeluaranApi.fpbbById(recordNumber(r, "permintaan_id")))),
+          Promise.all(apiRows(rfqResult).map((r) => pengeluaranApi.rfqById(recordNumber(r, "rfq_id")))),
+          Promise.all(apiRows(poResult).map((r) => pengeluaranApi.poById(recordNumber(r, "po_id")))),
+          Promise.all(apiRows(receiptResult).map((r) => pengeluaranApi.receiptById(recordNumber(r, "penerimaan_id")))),
+          Promise.all(apiRows(invoiceResult).map((r) => pengeluaranApi.invoiceById(recordNumber(r, "faktur_id")))),
+        ]);
+        if (!active) return;
+
+        const mappedMaterials = apiRows(materialResult).map((raw) => ({
+          id: String(recordNumber(raw, "bahan_id")),
+          name: recordText(raw, "nama_bahan"),
+          unit: (recordText(raw, "satuan") || "pcs") as "L" | "kg" | "pcs",
+          availableStock: recordNumber(raw, "stok_saat_ini"),
+          minimumStock: recordNumber(raw, "stok_minimum"),
+        }));
+        const mappedSuppliers: SupplierRecord[] = apiRows(supplierResult).map((raw) => ({
+          id: String(recordNumber(raw, "pemasok_id")),
+          code: recordText(raw, "kode_pemasok"),
+          name: recordText(raw, "nama_pemasok"),
+          city: recordText(raw, "alamat") || "-",
+          npwp: recordText(raw, "nomor_pajak") || "-",
+          qualificationStatus: (() => {
+            const qualification = recordText(raw, "status_kualifikasi").trim().toLowerCase();
+            const supplierStatus = recordText(raw, "status").trim().toLowerCase();
+            const disqualified = ["tidak memenuhi", "tidak layak", "tidak lulus", "ditolak", "gagal", "disqualified", "unqualified"];
+            const inactive = ["nonaktif", "tidak aktif", "inactive", "non-active"];
+            return qualification && !disqualified.some((term) => qualification.includes(term)) && !inactive.includes(supplierStatus)
+              ? "Terkualifikasi" : "Perlu pembaruan dokumen";
+          })(),
+          legalValidUntil: dateLabel(recordText(raw, "legalitas_berlaku_sampai")),
+          riskLevel: "Rendah",
+          rating: recordNumber(raw, "skor_kualitas"),
+          onTimeRatePercent: recordNumber(raw, "skor_pengiriman"),
+          paymentTermsDays: Number.parseInt(recordText(raw, "termin_pembayaran"), 10) || 30,
+        }));
+
+        const mappedRequests: PurchaseRequestRecord[] = fpbbDetails.map((raw) => {
+          const detail = recordArray(raw, "details")[0] ?? {};
+          const material = recordObject(detail, "bahan");
+          const statusRaw = recordText(raw, "status");
+          const status: RequestStatus = /tidak memenuhi/i.test(statusRaw)
+            ? "Tidak memenuhi syarat"
+            : /stok.*cukup|lengkap/i.test(statusRaw)
+              ? "Stok mencukupi"
+              : /rfq/i.test(statusRaw) ? "Sudah dibuat RFQ"
+              : /verifik|menunggu/i.test(statusRaw) ? "Menunggu verifikasi" : "Terverifikasi";
+          const qty = recordNumber(detail, "jumlah");
+          return {
+            id: String(recordNumber(raw, "permintaan_id")),
+            number: recordText(raw, "no_permintaan") || `FPBB-${recordNumber(raw, "permintaan_id")}`,
+            materialId: String(recordNumber(detail, "bahan_id")),
+            materialName: recordText(material, "nama_bahan") || "Bahan tidak diketahui",
+            quantity: qty,
+            unit: (recordText(detail, "satuan") || recordText(material, "satuan") || "pcs") as "L" | "kg" | "pcs",
+            warehouseName: "Gudang",
+            availableStock: detail.stok_tersedia === null || detail.stok_tersedia === undefined ? recordNumber(material, "stok_saat_ini") : recordNumber(detail, "stok_tersedia"),
+            minimumStock: recordNumber(material, "stok_minimum"),
+            productionRef: recordText(raw, "no_perintah_produksi") || "-",
+            requiredDateLabel: dateLabel(recordText(raw, "tanggal_dibutuhkan")),
+            createdDateLabel: dateLabel(recordText(raw, "tanggal_permintaan")),
+            priority: (/darurat|mendesak/i.test(recordText(raw, "prioritas")) ? "Mendesak" : /tinggi/i.test(recordText(raw, "prioritas")) ? "Tinggi" : "Normal"),
+            status,
+            purpose: recordText(raw, "alasan") || "-",
+            verificationNote: recordText(raw, "catatan_perubahan") || "-",
+          };
+        });
+
+        const mappedRfqs: RfqRecord[] = rfqDetails.map((raw) => {
+          const supplier = recordObject(raw, "pemasok");
+          const request = recordObject(raw, "permintaan_bahan");
+          const linkedRequest = mappedRequests.find((r) => r.id === String(recordNumber(raw, "permintaan_id")));
+          const sourceRequest = fpbbDetails.find((r) => recordNumber(r, "permintaan_id") === recordNumber(raw, "permintaan_id"));
+          const purchaseQty = recordArray(sourceRequest ?? {}, "details").reduce((sum, item) => sum + recordNumber(item, "jumlah_dibeli"), 0);
+          const price = recordNumber(raw, "nilai_penawaran");
+          const selected = recordText(raw, "status") === "Dipilih" || recordText(raw, "status_pemilihan") === "Terpilih";
+          const offer = {
+            id: String(recordNumber(raw, "rfq_id")),
+            quotationNumber: recordText(raw, "no_rfq") || `RFQ-${recordNumber(raw, "rfq_id")}`,
+            supplierId: String(recordNumber(raw, "pemasok_id")),
+            supplierName: recordText(supplier, "nama_pemasok") || "Pemasok",
+            unitPrice: purchaseQty > 0 ? price / purchaseQty : price,
+            totalPrice: price,
+            leadTimeDays: 0,
+            validUntilLabel: dateLabel(recordText(raw, "berlaku_sampai")),
+            paymentTerms: `Net ${mappedSuppliers.find((item) => item.id === String(recordNumber(raw, "pemasok_id")))?.paymentTermsDays ?? 30} Hari`,
+            qualityScore: recordNumber(supplier, "skor_kualitas"),
+            deliveryScore: recordNumber(supplier, "skor_pengiriman"),
+            priceScore: recordNumber(raw, "skor_evaluasi"),
+            overallScore: recordNumber(raw, "skor_evaluasi"),
+            qualificationStatus: "Terkualifikasi" as const,
+            riskLevel: "Rendah" as const,
+            evaluationNotes: recordText(raw, "dasar_pemilihan") || "",
+            isSelected: selected,
+          };
+          const rawStatus = recordText(raw, "status");
+          const status: RfqStatus = /po/i.test(rawStatus) ? "PO diterbitkan"
+            : selected ? "Pemasok terpilih"
+            : rawStatus === "Tidak Dipilih" ? "Tidak dipilih"
+            : price > 0 ? "Perlu evaluasi" : "Menunggu penawaran";
+          return {
+            id: String(recordNumber(raw, "rfq_id")),
+            supplierId: String(recordNumber(raw, "pemasok_id")),
+            supplierName: recordText(supplier, "nama_pemasok") || "Pemasok",
+            number: recordText(raw, "no_rfq") || `RFQ-${recordNumber(raw, "rfq_id")}`,
+            requestId: String(recordNumber(raw, "permintaan_id")),
+            requestNumber: recordText(request, "no_permintaan") || linkedRequest?.number || "-",
+            materialId: linkedRequest?.materialId || "",
+            materialName: linkedRequest?.materialName || "Bahan",
+            quantity: purchaseQty || linkedRequest?.quantity || 0,
+            unit: linkedRequest?.unit || "pcs",
+            dueDateLabel: dateLabel(recordText(raw, "berlaku_sampai")),
+            createdDateLabel: dateLabel(recordText(raw, "tanggal_rfq")),
+            status,
+            selectedOfferId: selected ? offer.id : undefined,
+            awardReason: recordText(raw, "dasar_pemilihan"),
+            offers: price > 0 ? [offer] : [],
+          };
+        });
+
+        const mappedOrders: PurchaseOrderRecord[] = poDetails.map((raw) => {
+          const lines = recordArray(raw, "details").map((line) => {
+            const material = recordObject(line, "bahan");
+            return {
+              id: String(recordNumber(line, "detail_po_id")),
+              materialName: recordText(material, "nama_bahan") || mappedMaterials.find((item) => item.id === String(recordNumber(line, "bahan_id")))?.name || `Bahan #${recordNumber(line, "bahan_id")}`,
+              quantity: recordNumber(line, "jumlah"),
+              unit: (recordText(material, "satuan") || "pcs") as "L" | "kg" | "pcs",
+              unitPrice: recordNumber(line, "harga_satuan"),
+              totalPrice: recordNumber(line, "total_baris"),
+            };
+          });
+          const rawStatus = recordText(raw, "status_persetujuan");
+          const status: PoStatus = recordText(raw, "tanggal_dikirim") ? "Dikirim ke pemasok" : /disetujui/i.test(rawStatus) ? "Disetujui" : /revisi|ditolak/i.test(rawStatus) ? "Perlu revisi" : "Menunggu persetujuan";
+          return {
+            id: String(recordNumber(raw, "po_id")),
+            number: recordText(raw, "no_po") || `PO-${recordNumber(raw, "po_id")}`,
+            supplierId: String(recordNumber(raw, "pemasok_id")),
+            supplierName: mappedSuppliers.find((supplier) => supplier.id === String(recordNumber(raw, "pemasok_id")))?.name || "Pemasok",
+            requestNumber: `FPBB-${recordNumber(raw, "permintaan_id")}`,
+            rfqNumber: `RFQ-${recordNumber(raw, "rfq_id")}`,
+            dateLabel: dateLabel(recordText(raw, "tanggal_po")),
+            warehouseName: recordText(raw, "alamat_pengiriman") || "Gudang",
+            paymentTerms: recordText(raw, "termin_pembayaran") || "-",
+            deliveryTerms: recordText(raw, "tanggal_pengiriman") || "-",
+            totalAmount: recordNumber(raw, "jumlah_total"),
+            approvalStageLabel: status === "Disetujui" ? "Disetujui" : "Menunggu persetujuan",
+            status,
+            revision: 1,
+            createdByUserId: String(recordNumber(raw, "dibuat_oleh")),
+            createdByName: "Pengguna sistem",
+            lines,
+            approvalSteps: recordArray(raw, "approval_logs").map((log, index) => ({
+              id: String(recordNumber(log, "persetujuan_id")), sequence: index + 1,
+              roleTitle: recordText(log, "tingkat_persetujuan") || "Approver",
+              actorName: `User #${recordNumber(log, "penyetuju_id")}`,
+              status: recordText(log, "keputusan") === "Disetujui" ? "Disetujui" : "Menunggu",
+              timestampLabel: dateLabel(recordText(log, "tanggal_keputusan")),
+              note: recordText(log, "alasan"),
+            })),
+            notes: recordText(raw, "alasan_darurat") || "",
+          };
+        });
+
+        const mappedReceipts: GoodsReceiptRecord[] = receiptDetails.map((raw) => {
+          const linkedPo = mappedOrders.find((po) => po.id === String(recordNumber(raw, "po_id")));
+          const lines = recordArray(raw, "details").map((line) => {
+            const material = recordObject(line, "bahan");
+            return {
+              id: String(recordNumber(line, "detail_penerimaan_id")),
+              materialName: recordText(material, "nama_bahan") || mappedMaterials.find((item) => item.id === String(recordNumber(line, "bahan_id")))?.name || `Bahan #${recordNumber(line, "bahan_id")}`,
+              unit: (recordText(material, "satuan") || "pcs") as "L" | "kg" | "pcs",
+              orderedQty: recordNumber(line, "jumlah_dipesan"),
+              receivedQty: recordNumber(line, "jumlah_diterima"),
+              acceptedQty: recordNumber(line, "jumlah_lolos"),
+              heldQty: recordNumber(line, "jumlah_ditolak"),
+              unitPrice: 0, batchNumber: "-", storageLocation: "Gudang",
+            };
+          });
+          const rawStatus = recordText(raw, "status_qc");
+          const qcStatus: QcStatus = /lolos|selesai|diterima/i.test(rawStatus) ? "Lolos QC" : /tahan|tolak/i.test(rawStatus) ? "Ditahan" : "Menunggu Inspeksi";
+          return {
+            id: String(recordNumber(raw, "penerimaan_id")),
+            number: recordText(raw, "no_penerimaan") || `GRN-${recordNumber(raw, "penerimaan_id")}`,
+            poId: String(recordNumber(raw, "po_id")), poNumber: `PO-${recordNumber(raw, "po_id")}`,
+            supplierId: linkedPo?.supplierId || "", supplierName: linkedPo?.supplierName || "Pemasok", dateLabel: dateLabel(recordText(raw, "tanggal_penerimaan")),
+            deliveryNoteNumber: "-", warehouseName: "Gudang", qcStatus,
+            qcInspector: recordText(raw, "qc_oleh"), qcNotes: recordText(raw, "catatan_selisih"),
+            lines, qcChecks: [],
+          };
+        });
+
+        const debtRows = apiRows(payableResult);
+        const mappedInvoices: VendorInvoiceRecord[] = invoiceDetails.map((raw) => {
+          const supplier = recordObject(raw, "pemasok");
+          const total = recordNumber(raw, "total_faktur");
+          const rawStatus = recordText(raw, "status_pencocokan");
+          const debt = debtRows.find((item) => recordNumber(item, "faktur_id") === recordNumber(raw, "faktur_id"));
+          const remaining = debt ? recordNumber(debt, "jumlah_sisa") : total;
+          const paid = debt ? Math.max(0, recordNumber(debt, "jumlah_utang") - remaining) : 0;
+          const status: VendorInvoiceStatus = /ditahan/i.test(rawStatus) ? "Selisih ditahan" : debt && remaining <= 0 ? "Lunas" : debt ? "Siap dibayar" : /cocok/i.test(rawStatus) ? "Siap dicatat utang" : "Perlu pencocokan";
+          return {
+            id: String(recordNumber(raw, "faktur_id")),
+            number: recordText(raw, "nomor_faktur") || `INV-${recordNumber(raw, "faktur_id")}`,
+            supplierInvoiceNumber: recordText(raw, "nomor_faktur"),
+            supplierId: String(recordNumber(raw, "pemasok_id")), supplierName: recordText(supplier, "nama_pemasok") || "Pemasok",
+            poNumber: "-", grnNumber: "-", issuedDateLabel: dateLabel(recordText(raw, "tanggal_faktur")),
+            dueDateLabel: dateLabel(recordText(raw, "tanggal_jatuh_tempo")), dueDateIso: recordText(raw, "tanggal_jatuh_tempo"), agingBucket: "Belum jatuh tempo",
+            daysFromDue: 0, totalAmount: total, eligibleAmount: total, heldAmount: 0,
+            paidAmount: paid, remainingAmount: remaining, status,
+            matchingSummary: recordText(raw, "alasan_penahanan") || "Status faktur dari BE; proses pencocokan lanjutan perlu didukung data PO/GRN.",
+            lines: [],
+          };
+        });
+
+        setSuppliers(mappedSuppliers);
+        setMaterials(mappedMaterials);
+        setPaymentRecords(apiRows(paymentResult).map((item) => ({
+          tanggal_pembayaran: item.tanggal_pembayaran,
+          jumlah_pembayaran: item.jumlah_pembayaran,
+        })));
+        setRequests(mappedRequests);
+        setRfqs(mappedRfqs);
+        setOrders(mappedOrders);
+        setReceipts(mappedReceipts);
+        setInvoices(mappedInvoices);
+      } catch (error) {
+        if (!active) return;
+        setDataError(error instanceof Error ? error.message : "Gagal memuat data pengeluaran dari server.");
+      } finally {
+        if (active) setDataLoading(false);
+      }
+    }
+    void loadFromBackend();
+    return () => { active = false; };
+  }, []);
 
   const activeTabMeta =
     PENGELUARAN_TABS.find((t) => t.key === activeTab) ?? PENGELUARAN_TABS[0];
@@ -222,18 +478,50 @@ export function PengeluaranView({
   }
 
   // Computed live payables snapshot
+  const invoicesAtSelectedDate: VendorInvoiceRecord[] = invoices.map((invoice) => {
+    const dueDate = invoice.dueDateIso
+      ? new Date(`${invoice.dueDateIso.slice(0, 10)}T00:00:00`)
+      : new Date(invoice.dueDateLabel);
+    const asOfDate = new Date(`${payablesDate}T00:00:00`);
+    const daysFromDue = Number.isNaN(dueDate.getTime())
+      ? 0
+      : Math.floor((asOfDate.getTime() - dueDate.getTime()) / 86_400_000);
+    const agingBucket: AgingBucketKey = daysFromDue <= 0 ? "Belum jatuh tempo"
+      : daysFromDue <= 30 ? "1–30 hari"
+      : daysFromDue <= 60 ? "31–60 hari"
+      : daysFromDue <= 90 ? "61–90 hari" : ">90 hari";
+    return {
+      ...invoice,
+      daysFromDue,
+      agingBucket,
+      status: invoice.status === "Siap dibayar" && daysFromDue > 0 ? "Lewat jatuh tempo" : invoice.status,
+    };
+  });
+  const selectedMonthPayments = paymentRecords.reduce((sum, payment) => {
+    const paymentDate = typeof payment.tanggal_pembayaran === "string" ? payment.tanggal_pembayaran : "";
+    const amount = typeof payment.jumlah_pembayaran === "number" ? payment.jumlah_pembayaran : Number(payment.jumlah_pembayaran ?? 0);
+    return paymentDate.slice(0, 7) === payablesDate.slice(0, 7) && Number.isFinite(amount) ? sum + amount : sum;
+  }, 0);
   const payablesSnapshot = computePayablesSnapshot(
-    invoices,
+    invoicesAtSelectedDate,
     payablesDate,
-    extraPaidThisSession,
+    selectedMonthPayments,
   );
 
-  // Period dataset with live open payables & session payment adjustments
-  const baseDataset = PENGELUARAN_PERIOD_DATASETS[period];
-  const livePeriodDataset = {
-    ...baseDataset,
-    vendorPayment: baseDataset.vendorPayment + extraPaidThisSession,
+  // Ringkasan dihitung dari seluruh transaksi yang berhasil dimuat dari BE.
+  const livePoValue = orders.reduce((sum, po) => sum + po.totalAmount, 0);
+  const liveVendorPayment = invoices.reduce((sum, invoice) => sum + invoice.paidAmount, 0);
+  const maxMillions = Math.max(1, Math.ceil(Math.max(livePoValue, liveVendorPayment) / 1_000_000 / 100) * 100);
+  const livePeriodDataset: PengeluaranPeriodDataset = {
+    key: "30d",
+    label: "Seluruh transaksi",
+    periodEndLabel: "Akumulasi seluruh transaksi yang dimuat dari server",
+    poValue: livePoValue,
+    vendorPayment: liveVendorPayment,
     openPayables: payablesSnapshot.totalOpenPayables,
+    yMaxMillions: maxMillions,
+    yTicksMillions: [0, maxMillions * 0.25, maxMillions * 0.5, maxMillions * 0.75, maxMillions],
+    series: [{ label: "Total tercatat", poMillions: livePoValue / 1_000_000, paymentMillions: liveVendorPayment / 1_000_000 }],
   };
 
   // Filtered lists for Pembelian
@@ -293,7 +581,7 @@ export function PengeluaranView({
   });
 
   // Filtered list for Utang & Pembayaran
-  const filteredInvoices = invoices.filter((inv) => {
+  const filteredInvoices = invoicesAtSelectedDate.filter((inv) => {
     if (invoiceStatusFilter !== "ALL" && inv.status !== invoiceStatusFilter) {
       return false;
     }
@@ -315,267 +603,142 @@ export function PengeluaranView({
   const selectedReceipt =
     receipts.find((g) => g.id === selectedReceiptId) ?? null;
   const selectedInvoice =
-    invoices.find((i) => i.id === selectedInvoiceId) ?? null;
+    invoicesAtSelectedDate.find((i) => i.id === selectedInvoiceId) ?? null;
 
   // Mutation handlers
-  function handleCreateRequest(input: {
-    materialId: string;
-    materialName: string;
-    quantity: number;
-    unit: "L" | "kg" | "pcs";
-    availableStock: number;
-    minimumStock: number;
-    productionRef: string;
-    requiredDateLabel: string;
-    priority: RequestPriority;
-    purpose: string;
+  async function handleCreateRequest(input: {
+    materialId: string; materialName: string; quantity: number; unit: "L" | "kg" | "pcs";
+    availableStock: number; minimumStock: number; productionRef: string; requiredDateLabel: string;
+    priority: RequestPriority; purpose: string;
   }) {
-    const nextSeq = 191 + requests.length;
-    const number = `FPBB-261116-0${nextSeq}`;
-    const newReq: PurchaseRequestRecord = {
-      id: `fpbb_261116_0${nextSeq}`,
-      number,
-      materialId: input.materialId,
-      materialName: input.materialName,
-      quantity: input.quantity,
-      unit: input.unit,
-      warehouseName: "Bandung RM",
-      availableStock: input.availableStock,
-      minimumStock: input.minimumStock,
-      productionRef: input.productionRef,
-      requiredDateLabel: input.requiredDateLabel,
-      createdDateLabel: "16 Nov 2026",
-      priority: input.priority,
-      status: "Menunggu verifikasi",
-      purpose: input.purpose,
-      verificationNote: "Baru diajukan oleh Produksi; menunggu verifikasi stok Gudang.",
-    };
-    setRequests((prev) => [newReq, ...prev]);
+    try {
+      await pengeluaranApi.createFpbb({
+        tanggal_dibutuhkan: apiDate(input.requiredDateLabel),
+        no_perintah_produksi: input.productionRef || null,
+        departemen: "Produksi", alasan: input.purpose,
+        prioritas: input.priority === "Mendesak" ? "Darurat" : input.priority,
+        details: [{ bahan_id: apiId(input.materialId, "Bahan"), jumlah: input.quantity, satuan: input.unit }],
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
-  function handleVerifyRequest(
-    requestId: string,
-    outcome: "Terverifikasi" | "Stok mencukupi",
-    note: string,
-  ) {
-    setRequests((prev) =>
-      prev.map((req) =>
-        req.id === requestId
-          ? {
-              ...req,
-              status: outcome,
-              verificationNote: note,
-            }
-          : req,
-      ),
-    );
+  async function handleVerifyRequest(requestId: string, outcome: "Terverifikasi" | "Stok mencukupi", note: string) {
+    try {
+      const id = apiId(requestId, "FPBB");
+      const raw = await pengeluaranApi.fpbbById(id);
+      const details = recordArray(raw, "details");
+      if (!details.length) throw new Error("FPBB ini tidak memiliki detail bahan untuk diverifikasi.");
+      await pengeluaranApi.verifyFpbb(id, {
+        layak_diproses: outcome === "Terverifikasi",
+        details: details.map((detail) => ({
+          detail_permintaan_id: recordNumber(detail, "detail_permintaan_id"),
+          stok_tersedia: detail.stok_tersedia === null || detail.stok_tersedia === undefined ? recordNumber(recordObject(detail, "bahan"), "stok_saat_ini") : recordNumber(detail, "stok_tersedia"),
+        })),
+        catatan_perubahan: note,
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
-  function handleCreateRfq(input: {
-    requestId: string;
-    dueDateLabel: string;
-    invitedSupplierIds: string[];
-  }) {
-    const req = requests.find((r) => r.id === input.requestId);
-    if (!req) return;
-    const nextSeq = 17 + rfqs.length;
-    const rfqNumber = `RFQ-261116-00${nextSeq}`;
-    const defaultPrice =
-      req.unit === "L" ? 8_000 : req.unit === "kg" ? 19_800 : 120;
-    const sup =
-      INITIAL_SUPPLIERS.find((s) => s.id === input.invitedSupplierIds[0]) ??
-      INITIAL_SUPPLIERS[0];
-
-    const newRfq: RfqRecord = {
-      id: `rfq_261116_00${nextSeq}`,
-      number: rfqNumber,
-      requestId: req.id,
-      requestNumber: req.number,
-      materialId: req.materialId,
-      materialName: req.materialName,
-      quantity: req.quantity,
-      unit: req.unit,
-      dueDateLabel: input.dueDateLabel,
-      createdDateLabel: "16 Nov 2026",
-      status: "Menunggu penawaran",
-      offers: [
-        {
-          id: `off_${nextSeq}_1`,
-          quotationNumber: `QUOTE-261116-00${nextSeq}`,
-          supplierId: sup.id,
-          supplierName: sup.name,
-          unitPrice: defaultPrice,
-          totalPrice: defaultPrice * req.quantity,
-          leadTimeDays: 2,
-          validUntilLabel: "30 Nov 2026",
-          paymentTerms: `Net ${sup.paymentTermsDays} Hari`,
-          qualityScore: 95,
-          deliveryScore: 95,
-          priceScore: 94,
-          overallScore: 94.7,
-          qualificationStatus: sup.qualificationStatus,
-          riskLevel: sup.riskLevel,
-          evaluationNotes: "Penawaran awal tercatat; menunggu penawaran pembanding.",
-          isSelected: false,
-        },
-      ],
-    };
-
-    setRfqs((prev) => [newRfq, ...prev]);
-    setRequests((prev) =>
-      prev.map((r) =>
-        r.id === req.id
-          ? { ...r, status: "Sudah dibuat RFQ", linkedRfqNumber: rfqNumber }
-          : r,
-      ),
-    );
-    setDocType("rfq");
-  }
-
-  function handleRecordOffer(
-    rfqId: string,
-    offerInput: {
-      supplierId: string;
-      unitPrice: number;
-      leadTimeDays: number;
-      evaluationNotes: string;
-    },
-  ) {
-    const sup =
-      INITIAL_SUPPLIERS.find((s) => s.id === offerInput.supplierId) ??
-      INITIAL_SUPPLIERS[0];
-    setRfqs((prev) =>
-      prev.map((rfq) => {
-        if (rfq.id !== rfqId) return rfq;
-        const newOffer = {
-          id: `off_${rfq.id}_${rfq.offers.length + 1}`,
-          quotationNumber: `QUOTE-261116-00${30 + rfq.offers.length}`,
-          supplierId: sup.id,
-          supplierName: sup.name,
-          unitPrice: offerInput.unitPrice,
-          totalPrice: offerInput.unitPrice * rfq.quantity,
-          leadTimeDays: offerInput.leadTimeDays,
-          validUntilLabel: "05 Des 2026",
-          paymentTerms: `Net ${sup.paymentTermsDays} Hari`,
-          qualityScore: 90,
-          deliveryScore: 89,
-          priceScore: 91,
-          overallScore: 90.0,
-          qualificationStatus: sup.qualificationStatus,
-          riskLevel: sup.riskLevel,
-          evaluationNotes: offerInput.evaluationNotes,
-          isSelected: false,
-        };
-        return {
-          ...rfq,
-          status: "Perlu evaluasi",
-          offers: [...rfq.offers, newOffer],
-        };
-      }),
-    );
-  }
-
-  function handleSelectWinningOffer(
-    rfqId: string,
-    offerId: string,
-    awardReason: string,
-  ) {
-    setRfqs((prev) =>
-      prev.map((rfq) => {
-        if (rfq.id !== rfqId) return rfq;
-        return {
-          ...rfq,
-          status: "Pemasok terpilih",
-          selectedOfferId: offerId,
-          awardReason,
-          offers: rfq.offers.map((o) => ({
-            ...o,
-            isSelected: o.id === offerId,
-          })),
-        };
-      }),
-    );
-  }
-
-  function handleCreatePo(input: {
-    rfqId?: string;
-    supplierId: string;
-    materialName: string;
-    quantity: number;
-    unit: "L" | "kg" | "pcs";
-    unitPrice: number;
-    paymentTerms: string;
-    deliveryTerms: string;
-  }) {
-    const sup =
-      INITIAL_SUPPLIERS.find((s) => s.id === input.supplierId) ??
-      INITIAL_SUPPLIERS[0];
-    const linkedRfq = rfqs.find((r) => r.id === input.rfqId);
-    const nextSeq = 47 + orders.length;
-    const poNumber = `PO-261116-00${nextSeq}`;
-    const totalAmount = input.quantity * input.unitPrice;
-
-    const newPo: PurchaseOrderRecord = {
-      id: `po_261116_00${nextSeq}`,
-      number: poNumber,
-      supplierId: sup.id,
-      supplierName: sup.name,
-      requestNumber: linkedRfq?.requestNumber ?? "FPBB-261114-0190",
-      rfqNumber: linkedRfq?.number ?? "RFQ-KONTRAK",
-      dateLabel: "16 Nov 2026",
-      warehouseName: "Bandung RM",
-      paymentTerms: input.paymentTerms,
-      deliveryTerms: input.deliveryTerms,
-      totalAmount,
-      approvalStageLabel: "Manajer Pengadaan",
-      status: "Menunggu persetujuan",
-      revision: 1,
-      createdByUserId: user.id,
-      createdByName: `${user.name} (${user.role})`,
-      notes: `PO baru diterbitkan dari ${linkedRfq?.number ?? "kontrak pengadaan"} dan menunggu persetujuan berjenjang.`,
-      lines: [
-        {
-          id: `pol_${nextSeq}_1`,
-          materialName: input.materialName,
-          quantity: input.quantity,
-          unit: input.unit,
-          unitPrice: input.unitPrice,
-          totalPrice: totalAmount,
-        },
-      ],
-      approvalSteps: [
-        {
-          id: `step_${nextSeq}_1`,
-          sequence: 1,
-          roleTitle: "Manajer Pengadaan",
-          actorName: "Dimas Saputra",
-          status: "Menunggu",
-          timestampLabel: "Menunggu persetujuan",
-          note: "Verifikasi kesesuaian kuotasi dan anggaran.",
-        },
-        {
-          id: `step_${nextSeq}_2`,
-          sequence: 2,
-          roleTitle: "Manajer Keuangan",
-          actorName: "Sinta Maharani",
-          status: "Berikutnya",
-          timestampLabel: "Setelah Manajer Pengadaan",
-          note: "Otorisasi keuangan.",
-        },
-      ],
-    };
-
-    setOrders((prev) => [newPo, ...prev]);
-    if (linkedRfq) {
-      setRfqs((prev) =>
-        prev.map((r) =>
-          r.id === linkedRfq.id
-            ? { ...r, status: "PO diterbitkan", linkedPoNumber: poNumber }
-            : r,
-        ),
-      );
+  async function handleCreateRfq(input: { requestId: string; invitedSupplierIds: string[] }) {
+    let createdAny = false;
+    try {
+      if (!input.invitedSupplierIds.length) throw new Error("Pilih minimal satu pemasok.");
+      const permintaan_id = apiId(input.requestId, "FPBB");
+      const request = await pengeluaranApi.fpbbById(permintaan_id);
+      if (recordArray(request, "details").length !== 1) {
+        throw new Error("Form RFQ saat ini hanya mendukung FPBB dengan satu baris bahan. FPBB multi-bahan tidak dibuat sebagian.");
+      }
+      const tanggal_rfq = new Date().toISOString().slice(0, 10);
+      for (const supplierId of input.invitedSupplierIds) {
+        const created = await pengeluaranApi.createRfq({
+          permintaan_id, pemasok_id: apiId(supplierId, "Pemasok"), tanggal_rfq,
+        });
+        createdAny = true;
+        const newRfqId = recordNumber(created, "rfq_id");
+        if (!newRfqId) throw new Error("BE tidak mengembalikan ID RFQ yang baru dibuat.");
+        await pengeluaranApi.sendRfq(newRfqId);
+      }
+      reloadAuthoritativeData();
+    } catch (error) {
+      reportMutationError(error);
+      if (createdAny) reloadAuthoritativeData();
     }
-    setDocType("po");
+  }
+
+  async function handleRecordOffer(rfqId: string, offerInput: { supplierId: string; unitPrice: number; evaluationNotes: string }) {
+    let offerSaved = false;
+    try {
+      const id = apiId(rfqId, "RFQ");
+      const raw = await pengeluaranApi.rfqById(id);
+      if (recordNumber(raw, "pemasok_id") !== apiId(offerInput.supplierId, "Pemasok")) {
+        throw new Error("Pemasok penawaran tidak sama dengan pemasok pada RFQ ini.");
+      }
+      const request = await pengeluaranApi.fpbbById(recordNumber(raw, "permintaan_id"));
+      const purchaseQty = recordArray(request, "details").reduce((sum, item) => sum + recordNumber(item, "jumlah_dibeli"), 0);
+      if (purchaseQty <= 0) throw new Error("FPBB tidak memiliki kekurangan bahan yang perlu dibeli.");
+      const priceTotal = offerInput.unitPrice * purchaseQty;
+      await pengeluaranApi.recordOffer(id, {
+        tanggal_penawaran: new Date().toISOString().slice(0, 10),
+        berlaku_sampai: null,
+        nilai_penawaran: priceTotal,
+      });
+      offerSaved = true;
+      const supplier = suppliers.find((item) => item.id === offerInput.supplierId);
+      const qualityRaw = supplier?.rating ?? 0;
+      const deliveryRaw = supplier?.onTimeRatePercent ?? 0;
+      const qualityScore = qualityRaw <= 5 ? qualityRaw * 20 : qualityRaw;
+      const deliveryScore = deliveryRaw <= 5 ? deliveryRaw * 20 : deliveryRaw;
+      const evaluationScore = Math.max(0, Math.min(100, Math.round((qualityScore + deliveryScore) / 2)));
+      await pengeluaranApi.evaluateRfq(id, {
+        skor_evaluasi: evaluationScore,
+        dasar_pemilihan: offerInput.evaluationNotes.trim().length >= 10 ? offerInput.evaluationNotes : "Evaluasi berdasarkan data kualitas dan ketepatan pengiriman pemasok.",
+      });
+      reloadAuthoritativeData();
+    } catch (error) {
+      reportMutationError(error);
+      if (offerSaved) reloadAuthoritativeData();
+    }
+  }
+
+  async function handleSelectWinningOffer(rfqId: string, _offerId: string, awardReason: string) {
+    try {
+      await pengeluaranApi.selectRfq(apiId(rfqId, "RFQ"), {
+        dasar_pemilihan: awardReason.trim().length >= 10 ? awardReason : "Pemasok dipilih berdasarkan hasil evaluasi.",
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
+  }
+
+  async function handleCreatePo(input: {
+    rfqId?: string; supplierId: string; materialName: string; quantity: number;
+    unit: "L" | "kg" | "pcs"; unitPrice: number; paymentTerms: string; deliveryTerms: string;
+  }) {
+    try {
+      if (!input.rfqId) throw new Error("PO hanya dapat dibuat dari RFQ yang terhubung ke FPBB.");
+      const rfqId = apiId(input.rfqId, "RFQ");
+      const rfq = await pengeluaranApi.rfqById(rfqId);
+      const requestId = recordNumber(rfq, "permintaan_id");
+      if (recordNumber(rfq, "pemasok_id") !== apiId(input.supplierId, "Pemasok")) {
+        throw new Error("Pemasok pada form PO tidak sama dengan pemasok yang terpilih di RFQ.");
+      }
+      const request = await pengeluaranApi.fpbbById(requestId);
+      const requestDetails = recordArray(request, "details");
+      if (requestDetails.length !== 1) throw new Error("Form PO saat ini hanya mendukung FPBB dengan satu baris bahan. FPBB multi-bahan tidak dibuat sebagian agar jumlah dan nilai PO tidak salah.");
+      const detail = requestDetails[0];
+      if (!detail) throw new Error("FPBB tidak memiliki detail bahan.");
+      const purchaseQty = recordNumber(detail, "jumlah_dibeli");
+      if (purchaseQty <= 0) throw new Error("Kebutuhan pembelian pada FPBB adalah nol; PO tidak dapat dibuat.");
+      await pengeluaranApi.createPo({
+        permintaan_id: requestId, rfq_id: rfqId,
+        tanggal_po: new Date().toISOString().slice(0, 10),
+        tanggal_pengiriman: null, alamat_pengiriman: input.deliveryTerms,
+        termin_pembayaran: input.paymentTerms, jumlah_pajak: 0,
+        items: [{ bahan_id: recordNumber(detail, "bahan_id"), jumlah: purchaseQty, harga_satuan: input.unitPrice }],
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
   function handleCreatePoFromRfq(rfqId: string) {
@@ -596,265 +759,96 @@ export function PengeluaranView({
     });
   }
 
-  function handleApprovePo(poId: string, note: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Disetujui",
-              approvalStageLabel: "Disetujui Penuh",
-              notes: `PO telah disetujui (${note}). Siap dikirim resmi ke pemasok.`,
-              approvalSteps: po.approvalSteps.map((s) => ({
-                ...s,
-                status: "Disetujui",
-                timestampLabel:
-                  s.status === "Disetujui"
-                    ? s.timestampLabel
-                    : "16 Nov 2026, 12:15 WIB",
-                note: s.status === "Disetujui" ? s.note : note,
-              })),
-            }
-          : po,
-      ),
-    );
+  async function handleApprovePo(poId: string, note: string) {
+    try {
+      await pengeluaranApi.decidePo(apiId(poId, "PO"), { keputusan: "Disetujui", alasan: note || "Disetujui." });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
-  function handleRequestRevisionPo(poId: string, reason: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Perlu revisi",
-              approvalStageLabel: "Dikembalikan untuk Revisi",
-              notes: `Perlu revisi: ${reason}`,
-            }
-          : po,
-      ),
-    );
+  function handleRequestRevisionPo(_poId: string, _reason: string) {
+    reportMutationError(new Error("BE saat ini belum menyediakan endpoint permintaan revisi PO. Status tidak diubah."));
   }
 
-  function handleResubmitRevisedPo(poId: string, note: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Menunggu persetujuan",
-              revision: po.revision + 1,
-              approvalStageLabel: "Manajer Keuangan",
-              notes: note,
-            }
-          : po,
-      ),
-    );
+  function handleResubmitRevisedPo(_poId: string, _note: string) {
+    reportMutationError(new Error("BE saat ini belum menyediakan endpoint pengajuan ulang PO. Status tidak diubah."));
   }
 
-  function handleSendPoToVendor(poId: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Dikirim ke pemasok",
-              approvalStageLabel: "Selesai",
-              notes:
-                "PO resmi telah dikirimkan kepada pemasok; menunggu kedatangan barang di Gudang.",
-            }
-          : po,
-      ),
-    );
+  async function handleSendPoToVendor(poId: string) {
+    try {
+      await pengeluaranApi.sendPo(apiId(poId, "PO"));
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
-  function handleRecordReceipt(input: {
-    poId: string;
-    receivedQty: number;
-    deliveryNoteNumber: string;
-    batchNumber: string;
-    storageLocation: string;
-  }) {
-    const po = orders.find((p) => p.id === input.poId);
-    if (!po) return;
-    const firstLine = po.lines[0];
-    if (!firstLine) return;
-    const nextSeq = 71 + receipts.length;
-    const grnNumber = `GRN-261116-00${nextSeq}`;
-
-    const newReceipt: GoodsReceiptRecord = {
-      id: `grn_261116_00${nextSeq}`,
-      number: grnNumber,
-      poId: po.id,
-      poNumber: po.number,
-      supplierId: po.supplierId,
-      supplierName: po.supplierName,
-      dateLabel: "16 Nov 2026",
-      deliveryNoteNumber: input.deliveryNoteNumber,
-      warehouseName: po.warehouseName,
-      qcStatus: "Menunggu Inspeksi",
-      qcNotes:
-        "Barang fisik baru diterima di dermaga gudang; menunggu pemeriksaan kualitas oleh tim QC.",
-      lines: [
-        {
-          id: `grnl_${nextSeq}_1`,
-          materialName: firstLine.materialName,
-          unit: firstLine.unit,
-          orderedQty: firstLine.quantity,
-          receivedQty: input.receivedQty,
-          acceptedQty: 0,
-          heldQty: 0,
-          unitPrice: firstLine.unitPrice,
-          batchNumber: input.batchNumber,
-          storageLocation: input.storageLocation,
-        },
-      ],
-      qcChecks: [
-        {
-          parameter: "Pemeriksaan Fisik & Segel Kemasan",
-          result: "Menunggu verifikasi petugas QC",
-          passed: true,
-        },
-        {
-          parameter: "Uji Spesifikasi Mutu Laboratorium",
-          result: "Menunggu hasil uji sampel",
-          passed: true,
-        },
-      ],
-    };
-
-    setReceipts((prev) => [newReceipt, ...prev]);
+  async function handleRecordReceipt(input: { poId: string; receivedQty: number; note: string }) {
+    try {
+      const poId = apiId(input.poId, "PO");
+      const po = await pengeluaranApi.poById(poId);
+      const details = recordArray(po, "details");
+      if (details.length !== 1) throw new Error("Form penerimaan saat ini hanya mendukung PO dengan satu baris bahan. PO multi-baris tidak diubah agar jumlah tidak salah diterapkan.");
+      await pengeluaranApi.createReceipt({
+        po_id: poId, tanggal_penerimaan: new Date().toISOString().slice(0, 10),
+        catatan_selisih: input.note || null,
+        details: details.map((line) => ({
+          bahan_id: recordNumber(line, "bahan_id"),
+          jumlah_diterima: input.receivedQty,
+        })),
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
-  function handleCompleteInspection(
-    receiptId: string,
-    acceptedQty: number,
-    heldQty: number,
-    qcNotes: string,
-  ) {
-    setReceipts((prev) =>
-      prev.map((rcpt) => {
-        if (rcpt.id !== receiptId) return rcpt;
-        const nextStatus: QcStatus = heldQty > 0 ? "Ditahan" : "Lolos QC";
-        return {
-          ...rcpt,
-          qcStatus: nextStatus,
-          qcInspector: `${user.name} (QC)`,
-          qcNotes,
-          lines: rcpt.lines.map((line, idx) =>
-            idx === 0
-              ? {
-                  ...line,
-                  acceptedQty,
-                  heldQty,
-                  holdReason:
-                    heldQty > 0
-                      ? `${formatQty(heldQty, line.unit)} ditahan di area karantina sesuai temuan QC.`
-                      : undefined,
-                }
-              : line,
-          ),
-          qcChecks: rcpt.qcChecks.map((chk) => ({
-            ...chk,
-            result:
-              heldQty > 0
-                ? `${formatQty(acceptedQty, rcpt.lines[0]?.unit ?? "unit")} lolos, ${formatQty(heldQty, rcpt.lines[0]?.unit ?? "unit")} ditahan`
-                : "Memenuhi standar mutu Ultrajaya (100% Lolos)",
-            passed: heldQty === 0,
-          })),
-        };
-      }),
-    );
+  async function handleCompleteInspection(receiptId: string, acceptedQty: number, heldQty: number, qcNotes: string) {
+    try {
+      const id = apiId(receiptId, "Penerimaan");
+      const receipt = await pengeluaranApi.receiptById(id);
+      const details = recordArray(receipt, "details");
+      if (details.length !== 1) throw new Error("Form QC saat ini hanya mendukung satu baris detail penerimaan. Tidak ada perubahan disimpan.");
+      let acceptedRemaining = acceptedQty;
+      let rejectedRemaining = heldQty;
+      await pengeluaranApi.processQc(id, {
+        details: details.map((line) => {
+          const received = recordNumber(line, "jumlah_diterima");
+          const accepted = Math.min(received, acceptedRemaining);
+          acceptedRemaining -= accepted;
+          const rejected = Math.min(Math.max(0, received - accepted), rejectedRemaining);
+          rejectedRemaining -= rejected;
+          return { detail_penerimaan_id: recordNumber(line, "detail_penerimaan_id"), jumlah_lolos: accepted, jumlah_ditolak: rejected };
+        }),
+        catatan_selisih: qcNotes,
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
 
-  function handleMatchInvoice(invoiceId: string) {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        const hasMismatch = inv.lines.some(
-          (l) => l.discrepancyType !== "NONE",
-        );
-        return {
-          ...inv,
-          status: hasMismatch ? "Selisih ditahan" : "Siap dicatat utang",
-          matchingSummary: hasMismatch
-            ? "3-way matching menemukan selisih kuantitas/harga; faktur ditahan untuk peninjauan."
-            : "3-way matching PO, GRN lolos QC, dan invoice vendor dinyatakan cocok 100%; siap dicatat sebagai utang usaha.",
-        };
-      }),
-    );
+  function handleMatchInvoice(_invoiceId: string) {
+    reportMutationError(new Error("BE belum menyediakan endpoint 3-way matching PO–penerimaan–faktur. Status faktur tidak diubah."));
   }
 
-  function handleResolveDiscrepancy(invoiceId: string, resolutionNote: string) {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        const adjustedRemaining = Math.max(0, inv.remainingAmount - inv.heldAmount);
-        return {
-          ...inv,
-          totalAmount: inv.eligibleAmount,
-          heldAmount: 0,
-          remainingAmount: adjustedRemaining,
-          status: inv.apJournalNumber ? "Siap dibayar" : "Siap dicatat utang",
-          discrepancyResolutionNote: resolutionNote,
-          matchingSummary: `Selisih telah diselesaikan melalui Debit Memo: ${resolutionNote}`,
-          lines: inv.lines.map((l) => ({
-            ...l,
-            invoiceBilledQty: l.grnAcceptedQty,
-            invoiceUnitPrice: l.poUnitPrice,
-            billedSubtotal: l.eligibleSubtotal,
-            discrepancyType: "NONE",
-            discrepancyAmount: 0,
-            discrepancyNote:
-              "Telah disesuaikan ke nilai layak bayar melalui Nota Potongan (Debit Memo).",
-          })),
-        };
-      }),
-    );
+  function handleResolveDiscrepancy(_invoiceId: string, _resolutionNote: string) {
+    reportMutationError(new Error("BE belum menyediakan proses Debit Memo/penyelesaian selisih faktur. Status tidak diubah."));
   }
 
-  function handleRecordPayable(invoiceId: string) {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        return {
-          ...inv,
-          status: "Siap dibayar",
-          apJournalNumber: inv.apJournalNumber ?? "JRN-261116-0021",
-          matchingSummary:
-            "Utang usaha dan jurnal persediaan bahan baku (JRN-261116-0021) telah dibukukan. Siap diproses pembayaran oleh Treasury.",
-        };
-      }),
-    );
+  function handleRecordPayable(_invoiceId: string) {
+    reportMutationError(new Error("BE menyimpan relasi PO dan penerimaan pada transaksi utang, bukan pada faktur. UI belum menyediakan pemilihan PO dan GRN yang cocok, jadi pencatatan utang belum dijalankan agar tidak menghubungkan dokumen yang salah."));
   }
 
-  function handleProcessPayment(
-    invoiceId: string,
-    paidAmount: number,
-    bankAccount: string,
-    bankRef: string,
-  ) {
-    setExtraPaidThisSession((prev) => prev + paidAmount);
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        const nextPaid = inv.paidAmount + paidAmount;
-        const nextRemaining = Math.max(0, inv.remainingAmount - paidAmount);
-        const nextStatus: VendorInvoiceStatus =
-          nextRemaining === 0 ? "Lunas" : inv.status;
-        return {
-          ...inv,
-          paidAmount: nextPaid,
-          remainingAmount: nextRemaining,
-          status: nextStatus,
-          lastPaymentNumber: "PV-261116-0048",
-          matchingSummary:
-            nextRemaining === 0
-              ? `Pembayaran lunas Rp${new Intl.NumberFormat("id-ID").format(paidAmount)} melalui ${bankAccount} (${bankRef}) tercatat pada PV-261116-0048.`
-              : `Pembayaran sebagian ${formatRupiahCompact(paidAmount)} (${bankRef}) tercatat; sisa saldo terutang ${formatRupiahCompact(nextRemaining)}.`,
-        };
-      }),
-    );
+  async function handleProcessPayment(invoiceId: string, paidAmount: number, bankAccount: string, bankRef: string) {
+    try {
+      const faktur_id = apiId(invoiceId, "Faktur");
+      const payables = apiRows(await pengeluaranApi.payables());
+      const debt = payables.find((item) => recordNumber(item, "faktur_id") === faktur_id);
+      if (!debt) throw new Error("Transaksi utang untuk faktur ini belum ada.");
+      await pengeluaranApi.createPayment({
+        tanggal_pembayaran: new Date().toISOString().slice(0, 10),
+        rekening_bank: bankAccount, referensi_pembayaran: bankRef,
+        allocations: [{ utang_id: recordNumber(debt, "utang_id"), jumlah_alokasi: paidAmount }],
+      });
+      reloadAuthoritativeData();
+    } catch (error) { reportMutationError(error); }
   }
+
 
   // Counts for Pembelian document selector badges
   const fpbbAttentionCount = requests.filter(
@@ -866,12 +860,52 @@ export function PengeluaranView({
   const poAttentionCount = orders.filter(
     (o) => o.status === "Menunggu persetujuan" || o.status === "Perlu revisi",
   ).length;
+  const summaryFollowUps = [
+    ...requests.filter((r) => r.status === "Menunggu verifikasi").map((r) => ({
+      id: `fpbb-${r.id}`, label: "Verifikasi permintaan bahan", sublabel: `${r.number} · ${r.materialName}`,
+      actionLabel: "Tinjau FPBB", targetTab: "pembelian" as const, targetDocType: "fpbb" as const,
+      reference: r.number, tone: "warning" as const,
+    })),
+    ...rfqs.filter((r) => r.status === "Perlu evaluasi" || r.status === "Menunggu penawaran").map((r) => ({
+      id: `rfq-${r.id}`, label: "Tindak lanjuti RFQ", sublabel: `${r.number} · ${r.materialName}`,
+      actionLabel: "Tinjau RFQ", targetTab: "pembelian" as const, targetDocType: "rfq" as const,
+      reference: r.number, tone: "info" as const,
+    })),
+    ...orders.filter((o) => o.status === "Menunggu persetujuan").map((o) => ({
+      id: `po-${o.id}`, label: "Persetujuan Purchase Order", sublabel: `${o.number} · ${o.supplierName}`,
+      actionLabel: "Tinjau PO", targetTab: "pembelian" as const, targetDocType: "po" as const,
+      reference: o.number, tone: "warning" as const,
+    })),
+  ];
+  const todayTaskQueue = [
+    ...requests.filter((r) => r.status === "Menunggu verifikasi").map((r) => ({
+      id: `task-fpbb-${r.id}`, task: `Verifikasi ${r.number}`, reference: r.number,
+      stageLabel: "Verifikasi Gudang", ownerRole: "Gudang", status: "Perlu ditinjau" as const,
+      actionLabel: "Tinjau FPBB", targetTab: "pembelian" as const, targetDocType: "fpbb" as const,
+      description: `Periksa ketersediaan ${r.materialName} sebelum proses pembelian.`,
+    })),
+    ...orders.filter((o) => o.status === "Menunggu persetujuan").map((o) => ({
+      id: `task-po-${o.id}`, task: `Persetujuan ${o.number}`, reference: o.number,
+      stageLabel: "Persetujuan PO", ownerRole: "Approver", status: "Perlu ditinjau" as const,
+      actionLabel: "Tinjau PO", targetTab: "pembelian" as const, targetDocType: "po" as const,
+      description: `Periksa nilai dan detail PO ${o.number}.`,
+    })),
+    ...receipts.filter((r) => r.qcStatus === "Menunggu Inspeksi").map((r) => ({
+      id: `task-grn-${r.id}`, task: `Inspeksi ${r.number}`, reference: r.number,
+      stageLabel: "Penerimaan & QC", ownerRole: "QC", status: "Sedang berjalan" as const,
+      actionLabel: "Tinjau QC", targetTab: "penerimaan" as const,
+      targetDocType: undefined,
+      description: `Lakukan pemeriksaan kualitas penerimaan ${r.number}.`,
+    })),
+  ];
 
   return (
     <section className={styles.page}>
       <header className={foundationStyles.banner}>
         <h1>{activeTabMeta.bannerTitle}</h1>
       </header>
+      {dataLoading ? <p role="status">Memuat data pengeluaran dari Supabase…</p> : null}
+      {dataError ? <p role="alert">Data pengeluaran gagal dimuat: {dataError}</p> : null}
 
       <div
         className={styles.tabBar}
@@ -915,22 +949,6 @@ export function PengeluaranView({
         {/* ================= 1. RINGKASAN ================= */}
         {activeTab === "ringkasan" && (
           <>
-            <div className={styles.filterBar}>
-              <label htmlFor="pengeluaran-period" className="sr-only">
-                Periode ringkasan pengeluaran
-              </label>
-              <div className={styles.selectControl}>
-                <select
-                  id="pengeluaran-period"
-                  value={period}
-                  onChange={(e) => setPeriod(e.target.value as PeriodOption)}
-                >
-                  <option value="30d">30 hari terakhir</option>
-                  <option value="7d">7 hari terakhir</option>
-                  <option value="90d">90 hari terakhir</option>
-                </select>
-              </div>
-            </div>
 
             <div className={styles.kpiGrid}>
               <article className={styles.kpiCard}>
@@ -979,7 +997,7 @@ export function PengeluaranView({
                   <h2 className={styles.cardTitle}>Perlu Ditindaklanjuti</h2>
                 </div>
                 <ul className={styles.followUpList}>
-                  {SUMMARY_FOLLOW_UPS.map((item) => (
+                  {summaryFollowUps.map((item) => (
                     <li className={styles.followUpItem} key={item.id}>
                       <div className={styles.followUpContent}>
                         <span className={styles.followUpText}>
@@ -1029,7 +1047,7 @@ export function PengeluaranView({
                     </tr>
                   </thead>
                   <tbody>
-                    {TODAY_TASK_QUEUE.map((row) => (
+                    {todayTaskQueue.map((row) => (
                       <tr key={row.id}>
                         <td>
                           <span className={styles.cellPrimary}>{row.task}</span>
@@ -1182,6 +1200,7 @@ export function PengeluaranView({
                     <option value="Terverifikasi">Terverifikasi</option>
                     <option value="Sudah dibuat RFQ">Sudah dibuat RFQ</option>
                     <option value="Stok mencukupi">Stok mencukupi</option>
+                    <option value="Tidak memenuhi syarat">Tidak memenuhi syarat</option>
                   </select>
                 )}
 
@@ -1199,6 +1218,7 @@ export function PengeluaranView({
                     </option>
                     <option value="Perlu evaluasi">Perlu evaluasi</option>
                     <option value="Pemasok terpilih">Pemasok terpilih</option>
+                    <option value="Tidak dipilih">Tidak dipilih</option>
                     <option value="PO diterbitkan">PO diterbitkan</option>
                   </select>
                 )}
@@ -2034,7 +2054,7 @@ export function PengeluaranView({
       <SuppliersDrawer
         open={suppliersOpen}
         onOpenChange={setSuppliersOpen}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
       />
 
       <CreateRequestDrawer
@@ -2042,6 +2062,7 @@ export function PengeluaranView({
         onOpenChange={setCreateRequestOpen}
         user={user}
         onCreateRequest={handleCreateRequest}
+        materials={materials}
       />
 
       <RequestDetailDrawer
@@ -2062,7 +2083,7 @@ export function PengeluaranView({
         onOpenChange={setCreateRfqOpen}
         user={user}
         verifiedRequests={requests.filter((r) => r.status === "Terverifikasi")}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
         initialRequestId={createRfqInitialReqId}
         onCreateRfq={handleCreateRfq}
       />
@@ -2073,7 +2094,7 @@ export function PengeluaranView({
           if (!open) setSelectedRfqId(null);
         }}
         user={user}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
         onRecordOffer={handleRecordOffer}
         onSelectWinningOffer={handleSelectWinningOffer}
         onCreatePoFromRfq={handleCreatePoFromRfq}
@@ -2084,7 +2105,7 @@ export function PengeluaranView({
         onOpenChange={setCreatePoOpen}
         user={user}
         rfqsReadyForPo={rfqs.filter((r) => r.status === "Pemasok terpilih")}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
         onCreatePo={handleCreatePo}
       />
 
@@ -2105,7 +2126,7 @@ export function PengeluaranView({
         onOpenChange={setRecordReceiptOpen}
         user={user}
         eligibleOrders={orders.filter(
-          (o) => o.status === "Dikirim ke pemasok" || o.status === "Disetujui",
+          (o) => o.status === "Dikirim ke pemasok",
         )}
         onRecordReceipt={handleRecordReceipt}
       />
