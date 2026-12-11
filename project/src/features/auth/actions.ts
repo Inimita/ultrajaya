@@ -43,21 +43,38 @@ export async function switchDemoRole(form: FormData) {
 export async function signOut() {
   try {
     const cookieStore = await cookies();
-
     const cookieHeader = cookieStore
       .getAll()
       .map((cookie) => `${cookie.name}=${cookie.value}`)
       .join("; ");
 
-    await fetch("http://localhost:3001/api/auth/logout", {
+    const baseUrl =
+      (process.env.NEXT_PUBLIC_API_URL ||
+        process.env.BE_API_URL ||
+        "https://backend-ultrajaya.vercel.app")
+        .trim()
+        .replace(/\/+$/, "");
+
+    await fetch(`${baseUrl}/api/auth/logout`, {
       method: "POST",
-      headers: {
-        cookie: cookieHeader,
-      },
+      headers: cookieHeader ? { cookie: cookieHeader } : undefined,
       cache: "no-store",
     });
+
+    for (const cookie of cookieStore.getAll()) {
+      cookieStore.delete(cookie.name);
+    }
   } catch (error) {
     console.error("Logout Backend Error:", error);
+
+    try {
+      const cookieStore = await cookies();
+      for (const cookie of cookieStore.getAll()) {
+        cookieStore.delete(cookie.name);
+      }
+    } catch {
+      // Tetap lanjutkan redirect ke login.
+    }
   }
 
   (await sessionCookie()).destroy();

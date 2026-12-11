@@ -68,12 +68,12 @@ export const getCurrentUser = cache(async (): Promise<User | null> => {
 
     if (!cookieHeader) return null;
 
-    const baseUrl = process.env.BE_API_URL;
-
-    if (!baseUrl) {
-      console.error("BE_API_URL belum dikonfigurasi.");
-      return null;
-    }
+    const baseUrl =
+      (process.env.NEXT_PUBLIC_API_URL ||
+        process.env.BE_API_URL ||
+        "https://backend-ultrajaya.vercel.app")
+        .trim()
+        .replace(/\/+$/, "");
 
     // Periksa session langsung ke backend.
     const response = await fetch(`${baseUrl}/api/auth/me`, {

@@ -1,4 +1,3 @@
-
 import { NextRequest, NextResponse } from "next/server";
 
 export const runtime = "nodejs";
@@ -7,17 +6,27 @@ type RouteContext = {
   params: Promise<{ path: string[] }>;
 };
 
+const DEFAULT_BACKEND_URL = "https://backend-ultrajaya.vercel.app";
+
+function resolveBackendBaseUrl(): string {
+  const rawBaseUrl =
+    process.env.NEXT_PUBLIC_API_URL ||
+    process.env.BE_API_URL ||
+    DEFAULT_BACKEND_URL;
+
+  return rawBaseUrl.trim().replace(/\/+$/, "");
+}
+
 async function proxyRequest(
   request: NextRequest,
   context: RouteContext
 ) {
-  try { 
+  try {
     const { path } = await context.params;
-
-    const baseUrl = process.env.BE_API_URL;
+    const baseUrl = resolveBackendBaseUrl();
 
     if (!baseUrl) {
-      throw new Error("BE_API_URL belum dikonfigurasi");
+      throw new Error("URL backend belum dikonfigurasi");
     }
 
     const endpoint = path.map(encodeURIComponent).join("/");
@@ -43,8 +52,8 @@ async function proxyRequest(
       options.body = await request.text();
     }
 
-console.log("PROXY TARGET:", url);
-console.log("PROXY METHOD:", request.method);
+    console.log("PROXY TARGET:", url);
+    console.log("PROXY METHOD:", request.method);
 
     const response = await fetch(url, options);
 
@@ -56,8 +65,8 @@ console.log("PROXY METHOD:", request.method);
     }
 
     // Teruskan cookie dari BE ke browser melalui FE
-    for (const cookie of response.headers.getSetCookie()) {
-      responseHeaders.append("set-cookie", cookie);
+    for (const setCookie of response.headers.getSetCookie()) {
+      responseHeaders.append("set-cookie", setCookie);
     }
 
     return new NextResponse(await response.text(), {
