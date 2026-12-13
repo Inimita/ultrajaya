@@ -1,9 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Search } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
+import { can } from "@/lib/auth/permissions";
 import foundationStyles from "@/components/foundation.module.css";
+import { CycleTaxJournalPanel } from "../cycle-tax-journal-panel";
 import {
   INITIAL_GOODS_RECEIPTS,
   INITIAL_PURCHASE_ORDERS,
@@ -125,6 +127,107 @@ export function PengeluaranView({
   const [requests, setRequests] = useState<PurchaseRequestRecord[]>(() => [
     ...INITIAL_PURCHASE_REQUESTS,
   ]);
+  const [pendingProdOrders, setPendingProdOrders] = useState<
+    Array<{
+      id_order: string;
+      tanggal_order: string | null;
+      target_quantity: number | null;
+      planning_note: string | null;
+      fpbb_reference: string | null;
+      rencana_produksi?: {
+        bom?: {
+          products?: { product_name?: string | null } | null;
+        } | null;
+      } | null;
+    }>
+  >([]);
+  const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(
+    null,
+  );
+  const canVerifyFpbb = can(user, "requests:verify");
+
+  const fetchPendingProdOrders = useCallback(async () => {
+    try {
+      const res = await fetch("/api/backend/produksi/orders", {
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        data?: Array<{
+          id_order: string;
+          status_order?: string;
+          tanggal_order?: string | null;
+          target_quantity?: number | null;
+          planning_note?: string | null;
+          fpbb_reference?: string | null;
+          rencana_produksi?: {
+            bom?: {
+              products?: { product_name?: string | null } | null;
+            } | null;
+          } | null;
+        }>;
+      };
+      const pending = (json.data ?? [])
+        .filter((o) => o.status_order === "Menunggu bahan (FPBB)")
+        .map((o) => ({
+          id_order: o.id_order,
+          tanggal_order: o.tanggal_order ?? null,
+          target_quantity: o.target_quantity ?? null,
+          planning_note: o.planning_note ?? null,
+          fpbb_reference: o.fpbb_reference ?? null,
+          rencana_produksi: o.rencana_produksi ?? null,
+        }));
+      setPendingProdOrders(pending);
+    } catch {
+      // Abaikan jika backend belum aktif
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        void fetchPendingProdOrders();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchPendingProdOrders]);
+
+  async function handleAccOrderBahan(orderId: string) {
+    if (!canVerifyFpbb) return;
+    setConfirmingOrderId(orderId);
+    try {
+      const res = await fetch(
+        `/api/backend/produksi/orders/${encodeURIComponent(orderId)}/konfirmasi-bahan`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            planning_note:
+              "Bahan baku diverifikasi & di-ACC tersedia oleh Warehouse (Pengeluaran).",
+          }),
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.message ?? "Gagal mengonfirmasi bahan (ACC FPBB).");
+      }
+      await fetchPendingProdOrders();
+      window.alert(
+        `Order ${orderId} berhasil di-ACC Warehouse dan diteruskan ke status Siap dirilis.`,
+      );
+    } catch (err) {
+      window.alert(
+        err instanceof Error ? err.message : "Gagal ACC FPBB order produksi.",
+      );
+    } finally {
+      setConfirmingOrderId(null);
+    }
+  }
   const [rfqs, setRfqs] = useState<RfqRecord[]>(() => [...INITIAL_RFQS]);
   const [orders, setOrders] = useState<PurchaseOrderRecord[]>(() => [
     ...INITIAL_PURCHASE_ORDERS,
@@ -1265,6 +1368,83 @@ export function PengeluaranView({
               orders={orders}
             />
 
+            {/* Table 2A-0: Antrean ACC Bahan Produksi (FPBB) oleh Warehouse */}
+            {docType === "fpbb" && (
+              <section className={styles.card}>
+                <div className={styles.cardHeader}>
+                  <h2 className={styles.cardTitle}>
+                    Antrean ACC Bahan Order Produksi (FPBB) — Warehouse (
+                    {pendingProdOrders.length})
+                  </h2>
+                </div>
+                <div
+                  className={styles.tableWrap}
+                  role="region"
+                  tabIndex={0}
+                  aria-label="Antrean ACC Bahan Order Produksi"
+                >
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">No. Order Produksi</th>
+                        <th scope="col">Produk &amp; Target</th>
+                        <th scope="col">Ref. FPBB</th>
+                        <th scope="col">Catatan PPIC</th>
+                        <th scope="col">Aksi Warehouse</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pendingProdOrders.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className={styles.emptyRow}>
+                            Tidak ada order produksi berstatus Menunggu bahan
+                            (FPBB) saat ini.
+                          </td>
+                        </tr>
+                      ) : (
+                        pendingProdOrders.map((ord) => (
+                          <tr key={ord.id_order}>
+                            <td>
+                              <strong>{ord.id_order}</strong>
+                            </td>
+                            <td>
+                              {ord.rencana_produksi?.bom?.products
+                                ?.product_name ?? "Produk Produksi"}
+                              {ord.target_quantity != null
+                                ? ` · ${ord.target_quantity.toLocaleString("id-ID")} karton`
+                                : ""}
+                            </td>
+                            <td>{ord.fpbb_reference ?? "—"}</td>
+                            <td>{ord.planning_note ?? "—"}</td>
+                            <td>
+                              {canVerifyFpbb ? (
+                                <button
+                                  type="button"
+                                  className={styles.primaryButton}
+                                  disabled={confirmingOrderId === ord.id_order}
+                                  onClick={() =>
+                                    void handleAccOrderBahan(ord.id_order)
+                                  }
+                                >
+                                  {confirmingOrderId === ord.id_order
+                                    ? "Memproses..."
+                                    : "ACC Bahan Tersedia"}
+                                </button>
+                              ) : (
+                                <span className={styles.mutedDash}>
+                                  Khusus Warehouse (requests:verify)
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
             {/* Table 2A: Permintaan Pembelian (FPBB) */}
             {docType === "fpbb" && (
               <section className={styles.card}>
@@ -2028,6 +2208,8 @@ export function PengeluaranView({
             </section>
           </>
         )}
+
+        <CycleTaxJournalPanel cycle="pengeluaran" />
       </div>
 
       {/* ================= DRAWERS ================= */}

@@ -15,7 +15,6 @@ import type {
 import { roleSchema } from "@/shared/contracts/auth";
 import {
   authorize,
-  validateAssignments,
   type Permission,
 } from "./permissions";
 
@@ -115,8 +114,11 @@ export const getCurrentUser = cache(async (): Promise<User | null> => {
     const assignments: CycleAssignment[] = [];
 
     for (const assignment of data.assignments) {
+      if (!VALID_CYCLES.includes(assignment.cycle)) {
+        // Abaikan siklus backend-only seperti "perpajakan" agar akun (mis. Serana) tetap bisa login
+        continue;
+      }
       if (
-        !VALID_CYCLES.includes(assignment.cycle) ||
         !Array.isArray(assignment.duties) ||
         !assignment.duties.every(
           (duty: unknown) => typeof duty === "string",
@@ -129,10 +131,6 @@ export const getCurrentUser = cache(async (): Promise<User | null> => {
         cycle: assignment.cycle,
         duties: assignment.duties,
       });
-    }
-
-    if (!validateAssignments(parsedRole.data, assignments)) {
-      return null;
     }
 
     // Bentuk data sesuai kontrak FE.

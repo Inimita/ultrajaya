@@ -5,6 +5,7 @@ import { AlertTriangle, Search } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
 import { can } from "@/lib/auth/permissions";
 import foundationStyles from "@/components/foundation.module.css";
+import { CycleTaxJournalPanel } from "../cycle-tax-journal-panel";
 import {
   INITIAL_BATCHES,
   INITIAL_MRP_SUMMARY,
@@ -83,13 +84,33 @@ function actionLabelForOrder(status: ProductionOrderStatus): string {
   switch (status) {
     case "Kekurangan bahan":
       return "Tinjau Kebutuhan Bahan";
+    case "Menunggu bahan (FPBB)":
+      return "Konfirmasi Bahan";
     case "Siap dirilis":
       return "Rilis Order";
-    case "Menunggu bahan (FPBB)":
     case "Dirilis ke produksi":
       return "Lihat order";
   }
 }
+
+type RencanaBomOption = {
+  id_bom: string;
+  versi: string;
+  status_bom: string;
+  products?: {
+    product_id: string;
+    product_name: string;
+  } | null;
+};
+
+type RencanaProduksiRecord = {
+  id_rencana: number;
+  id_bom: string;
+  periode: string;
+  target_produksi: number;
+  status_rencana: string;
+  bom?: RencanaBomOption | null;
+};
 
 function actionLabelForBatch(batch: ProductionBatchRecord): string {
   switch (batch.nextAction) {
@@ -530,8 +551,62 @@ console.log("Hasil mapping Batch Produksi:", mappedBatches);
   }, []);
 
   useEffect(() => {
-    void fetchOrderBahan();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        void fetchOrderBahan();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [fetchOrderBahan]);
+
+  // Rencana Produksi (MPS) & BOM Aktif
+  const [rencanaList, setRencanaList] = useState<RencanaProduksiRecord[]>([]);
+  const [activeBoms, setActiveBoms] = useState<RencanaBomOption[]>([]);
+  const [rencanaFormOpen, setRencanaFormOpen] = useState(false);
+  const [rencanaSubmitting, setRencanaSubmitting] = useState(false);
+  const [rencanaError, setRencanaError] = useState("");
+  const [rencanaForm, setRencanaForm] = useState({
+    id_bom: "",
+    periode: localDateValue().slice(0, 7),
+    target_produksi: "",
+  });
+
+  const fetchRencanaAndBoms = useCallback(async () => {
+    try {
+      const response = await fetch("/api/backend/produksi/rencana", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!response.ok) return;
+      const result = (await response.json()) as {
+        data?: { items?: RencanaProduksiRecord[]; boms?: RencanaBomOption[] };
+      };
+      if (Array.isArray(result.data?.items)) {
+        setRencanaList(result.data.items);
+      }
+      if (Array.isArray(result.data?.boms)) {
+        setActiveBoms(result.data.boms);
+      }
+    } catch (error) {
+      console.error("Fetch Rencana Produksi Error:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        void fetchRencanaAndBoms();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchRencanaAndBoms]);
 
   function updateOrderBahanDetail(index: number, patch: Partial<(typeof orderBahanForm.details)[number]>) {
     setOrderBahanForm((current) => ({
@@ -615,10 +690,18 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
 
     const responseText = await response.text();
 
-    let result: any = {};
+    let result: {
+      message?: string;
+      data?: { no_permintaan?: string; nomor_fpbb?: string };
+    } = {};
 
     try {
-      result = responseText ? JSON.parse(responseText) : {};
+      result = responseText
+        ? (JSON.parse(responseText) as {
+            message?: string;
+            data?: { no_permintaan?: string; nomor_fpbb?: string };
+          })
+        : {};
     } catch {
       throw new Error(
         `Response BE bukan JSON. HTTP ${response.status}: ${responseText}`
@@ -808,6 +891,128 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
         error instanceof Error
           ? error.message
           : "Terjadi kesalahan saat meninjau kebutuhan bahan.",
+      );
+    }
+  }
+
+  async function handleConfirmMaterials(orderId: string, note: string) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/orders/${encodeURIComponent(orderId)}/konfirmasi-bahan`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ planning_note: note }),
+        },
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(
+          result.message || `Gagal konfirmasi bahan (HTTP ${response.status})`,
+        );
+      }
+      const updatedOrder = result.data
+        ? mapProductionOrderFromApi(result.data)
+        : null;
+      setOrders((prev) =>
+        prev.map((order) =>
+          order.id === orderId
+            ? updatedOrder ?? {
+                ...order,
+                status: "Siap dirilis",
+                planningNote: note || order.planningNote,
+              }
+            : order,
+        ),
+      );
+      window.alert("Bahan dikonfirmasi tersedia. Order kini berstatus Siap dirilis.");
+    } catch (error) {
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan saat mengonfirmasi bahan.",
+      );
+    }
+  }
+
+  async function handleCreateRencanaSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canCreateOrderBahan) return;
+    const qty = Number(rencanaForm.target_produksi);
+    if (!rencanaForm.id_bom || !rencanaForm.periode.trim() || !Number.isFinite(qty) || qty <= 0) {
+      setRencanaError("Pilih BOM aktif, periode, dan target produksi (> 0).");
+      return;
+    }
+    setRencanaSubmitting(true);
+    setRencanaError("");
+    try {
+      const response = await fetch("/api/backend/produksi/rencana", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id_bom: rencanaForm.id_bom,
+          periode: rencanaForm.periode.trim(),
+          target_produksi: qty,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.message || "Gagal membuat rencana produksi.");
+      }
+      setRencanaForm({ id_bom: "", periode: localDateValue().slice(0, 7), target_produksi: "" });
+      setRencanaFormOpen(false);
+      await fetchRencanaAndBoms();
+    } catch (error) {
+      setRencanaError(error instanceof Error ? error.message : "Gagal membuat rencana produksi.");
+    } finally {
+      setRencanaSubmitting(false);
+    }
+  }
+
+  async function handleCreateOrderFromRencana(rencana: RencanaProduksiRecord) {
+    if (!canCreateOrderBahan) return;
+    try {
+      const suffix = `${rencana.id_rencana}-${String(orders.length + 1).padStart(3, "0")}`;
+      const idOrder = `PO-${localDateValue().replaceAll("-", "")}-${suffix}`;
+      const response = await fetch("/api/backend/produksi/orders", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id_order: idOrder,
+          id_rencana: rencana.id_rencana,
+          tanggal_order: localDateValue(),
+          target_quantity: rencana.target_produksi,
+          status_order: "Kekurangan bahan",
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.message || "Gagal membuat order produksi.");
+      }
+      const refreshRes = await fetch("/api/backend/produksi/orders", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (refreshRes.ok) {
+        const refreshed = await refreshRes.json();
+        if (Array.isArray(refreshed.data)) {
+          setOrders(
+            refreshed.data
+              .map(mapProductionOrderFromApi)
+              .filter((o: ProductionOrderRecord | null): o is ProductionOrderRecord => o !== null),
+          );
+        }
+      }
+      setPlanningView("orders");
+      syncUrl("perencanaan", "orders");
+      window.alert(`Production Order ${idOrder} berhasil dibuat.`);
+    } catch (error) {
+      window.alert(
+        error instanceof Error ? error.message : "Gagal membuat order produksi.",
       );
     }
   }
@@ -1254,6 +1459,49 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
     }
   }
 
+  async function handleSaveHppCosts(
+    batchId: string,
+    costs: { material_cost: number; labor_cost: number; overhead_cost: number },
+  ) {
+    try {
+      const response = await fetch(
+        `/api/backend/produksi/batches/${encodeURIComponent(batchId)}/hpp/biaya`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(costs),
+        },
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(
+          result.message || `Gagal menyimpan komponen biaya (HTTP ${response.status})`,
+        );
+      }
+      const refreshResponse = await fetch("/api/backend/produksi/batches", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (refreshResponse.ok) {
+        const refreshResult = await refreshResponse.json();
+        if (Array.isArray(refreshResult.data)) {
+          setBatches(
+            refreshResult.data
+              .map(mapProductionBatchFromApi)
+              .filter((b: ProductionBatchRecord | null): b is ProductionBatchRecord => b !== null),
+          );
+        }
+      }
+      window.alert("Komponen biaya HPP berhasil disimpan ke backend.");
+    } catch (error) {
+      window.alert(
+        error instanceof Error ? error.message : "Gagal menyimpan komponen biaya HPP.",
+      );
+    }
+  }
+
   async function handleReviewHpp(
     batchId: string,
     controllerNote: string,
@@ -1517,11 +1765,103 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
         aria-labelledby={`produksi-tab-${activeTab}`}
         className={styles.page}
       >
-        {/* {(ordersUsingFallback || mrpUsingFallback || batchesUsingFallback || orders.some((entry) => entry.isDemoFallback) || mrpItems.some((entry) => entry.isDemoFallback) || batches.some((entry) => entry.isDemoFallback)) && (
-          // <div className={styles.drawerNotice} role="status">
-          //   Data contoh sementara sedang digunakan untuk modul yang belum berhasil dimuat dari backend. Data ini bukan data transaksi aktual.
-          // </div>
-        )} */}
+        <nav
+          aria-label="Alur Kerja Siklus Produksi"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+            gap: 8,
+            padding: "10px 12px",
+            background: "#f8fafc",
+            border: "1px solid #dbe4f0",
+            borderRadius: 12,
+          }}
+        >
+          {[
+            {
+              step: "1. Rencana & Order",
+              count: orders.filter((o) => o.status === "Kekurangan bahan" || o.status === "Siap dirilis").length,
+              onClick: () => {
+                setActiveTab("perencanaan");
+                setPlanningView("orders");
+                syncUrl("perencanaan", "orders");
+              },
+              active: activeTab === "perencanaan" && planningView !== "mrp",
+            },
+            {
+              step: "2. Bahan (MRP/FPBB)",
+              count: orders.filter((o) => o.status === "Menunggu bahan (FPBB)").length,
+              onClick: () => {
+                setActiveTab("perencanaan");
+                setPlanningView("mrp");
+                syncUrl("perencanaan", "mrp");
+              },
+              active: activeTab === "perencanaan" && planningView === "mrp",
+            },
+            {
+              step: "3. Eksekusi Batch",
+              count: batches.filter((b) => b.status === "Dalam Proses").length,
+              onClick: () => {
+                setActiveTab("batch");
+                syncUrl("batch");
+              },
+              active: activeTab === "batch",
+            },
+            {
+              step: "4. QC Release",
+              count: batches.filter((b) => b.status === "Menunggu QC" || b.status === "Ditahan").length,
+              onClick: () => {
+                setActiveTab("batch");
+                syncUrl("batch");
+              },
+              active: false,
+            },
+            {
+              step: "5. Gudang AS/RS",
+              count: batches.filter((b) => b.storageState === "Siap disimpan").length,
+              onClick: () => {
+                setActiveTab("gudang-hpp");
+                setGudangHppView("gudang");
+                syncUrl("gudang-hpp", "gudang");
+              },
+              active: activeTab === "gudang-hpp" && gudangHppView === "gudang",
+            },
+            {
+              step: "6. Biaya & HPP",
+              count: batches.filter((b) => b.hppAuditStatus === "Perlu tinjauan HPP").length,
+              onClick: () => {
+                setActiveTab("gudang-hpp");
+                setGudangHppView("hpp");
+                syncUrl("gudang-hpp", "hpp");
+              },
+              active: activeTab === "gudang-hpp" && gudangHppView === "hpp",
+            },
+          ].map((item) => (
+            <button
+              key={item.step}
+              type="button"
+              onClick={item.onClick}
+              style={{
+                textAlign: "left",
+                padding: "8px 10px",
+                borderRadius: 8,
+                border: item.active ? "1px solid #1d4ed8" : "1px solid #e2e8f0",
+                background: item.active ? "#eff6ff" : "#ffffff",
+                cursor: "pointer",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 700, color: item.active ? "#1d4ed8" : "#1e293b" }}>
+                {item.step}
+              </span>
+              <span style={{ fontSize: 11, color: "#64748b" }}>
+                {item.count} antrean aktif
+              </span>
+            </button>
+          ))}
+        </nav>
         {/* ================= TAB 1: RINGKASAN ================= */}
         {activeTab === "ringkasan" && (
           <>
@@ -2052,12 +2392,99 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
               )}
 
               {planningView === "mps" && (
-                <div
-                  className={styles.tableWrap}
-                  role="region"
-                  tabIndex={0}
-                  aria-label="Tabel Jadwal Induk Produksi (MPS)"
-                >
+                <>
+                  {canCreateOrderBahan && (
+                    <div style={{ marginBottom: 14, padding: 12, border: "1px solid #dbe4f0", borderRadius: 10, background: "#f8fafc" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <strong style={{ fontSize: 13.5 }}>Rencana Produksi (MPS) dari BOM Aktif ({rencanaList.length})</strong>
+                          <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
+                            Buat rencana produksi terlebih dahulu, lalu terbitkan Production Order ke tahap cek bahan.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          className={styles.primaryButton}
+                          onClick={() => {
+                            setRencanaError("");
+                            setRencanaFormOpen((v) => !v);
+                          }}
+                        >
+                          {rencanaFormOpen ? "Tutup Form MPS" : "Buat Rencana Produksi"}
+                        </button>
+                      </div>
+
+                      {rencanaFormOpen && (
+                        <form onSubmit={handleCreateRencanaSubmit} style={{ marginTop: 12, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, alignItems: "end" }}>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                            BOM Produk Aktif
+                            <select
+                              value={rencanaForm.id_bom}
+                              onChange={(e) => setRencanaForm((p) => ({ ...p, id_bom: e.target.value }))}
+                              required
+                            >
+                              <option value="">Pilih BOM aktif</option>
+                              {activeBoms.map((b) => (
+                                <option key={b.id_bom} value={b.id_bom}>
+                                  {b.id_bom} · {b.products?.product_name ?? "Produk"} (v{b.versi})
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                            Periode (YYYY-MM)
+                            <input
+                              type="text"
+                              value={rencanaForm.periode}
+                              onChange={(e) => setRencanaForm((p) => ({ ...p, periode: e.target.value }))}
+                              placeholder="2026-12"
+                              required
+                            />
+                          </label>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                            Target Produksi (Karton)
+                            <input
+                              type="number"
+                              min={1}
+                              value={rencanaForm.target_produksi}
+                              onChange={(e) => setRencanaForm((p) => ({ ...p, target_produksi: e.target.value }))}
+                              placeholder="1000"
+                              required
+                            />
+                          </label>
+                          <button type="submit" className={styles.primaryButton} disabled={rencanaSubmitting}>
+                            {rencanaSubmitting ? "Menyimpan..." : "Simpan Rencana"}
+                          </button>
+                          {rencanaError && <p style={{ gridColumn: "1 / -1", color: "#b91c1c", fontSize: 12, margin: 0 }}>{rencanaError}</p>}
+                        </form>
+                      )}
+
+                      {rencanaList.length > 0 && (
+                        <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          {rencanaList.slice(0, 6).map((ren) => (
+                            <div key={ren.id_rencana} style={{ padding: "8px 10px", background: "#fff", border: "1px solid #e2e8f0", borderRadius: 8, fontSize: 12, display: "flex", alignItems: "center", gap: 10 }}>
+                              <span>
+                                <strong>#{ren.id_rencana}</strong> · {ren.bom?.products?.product_name ?? ren.id_bom} ({ren.periode}) · {formatQuantityWithUnit(ren.target_produksi, "karton")}
+                              </span>
+                              <button
+                                type="button"
+                                className={styles.textLink}
+                                onClick={() => void handleCreateOrderFromRencana(ren)}
+                              >
+                                + Buat Order
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div
+                    className={styles.tableWrap}
+                    role="region"
+                    tabIndex={0}
+                    aria-label="Tabel Jadwal Induk Produksi (MPS)"
+                  >
                   <table>
                     <thead>
                       <tr>
@@ -2121,7 +2548,8 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
                       )}
                     </tbody>
                   </table>
-                </div>
+                  </div>
+                </>
               )}
 
               {planningView === "mrp" && (
@@ -3148,6 +3576,8 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
             )}
           </>
         )}
+
+        <CycleTaxJournalPanel cycle="produksi" />
       </div>
 
       {/* Drawers */}
@@ -3158,6 +3588,7 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
         }}
         user={user}
         onReviewMaterials={handleReviewMaterials}
+        onConfirmMaterials={handleConfirmMaterials}
         onReleaseOrder={handleReleaseOrder}
         onOpenBatch={(batchNumber) => openBatchRecord(batchNumber, "batch")}
       />
@@ -3190,6 +3621,7 @@ async function submitOrderBahan(event: FormEvent<HTMLFormElement>) {
           if (!open) setSelectedHppBatchId(null);
         }}
         user={user}
+        onSaveHppCosts={handleSaveHppCosts}
         onReviewHpp={handleReviewHpp}
       />
     </section>

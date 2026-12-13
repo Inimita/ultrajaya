@@ -6,7 +6,7 @@ export type PenggajianTab =
 
 export type AbsensiKinerjaSubView = "absensi" | "kinerja";
 
-export type PayrollPeriodKey = "2026-11" | "2026-10" | "2026-09" | "2026-12";
+export type PayrollPeriodKey = string;
 
 export type TaskQueueStatus =
   | "Perlu ditinjau"
@@ -95,12 +95,7 @@ export function normalizeSubView(raw?: string): AbsensiKinerjaSubView {
 }
 
 export function normalizePeriodKey(raw?: string): PayrollPeriodKey {
-  if (
-    raw === "2026-11" ||
-    raw === "2026-10" ||
-    raw === "2026-09" ||
-    raw === "2026-12"
-  ) {
+  if (raw && /^\d{4}-\d{2}$/.test(raw)) {
     return raw;
   }
   return "2026-11";
@@ -242,6 +237,11 @@ export interface AttendanceRecord {
   spklReference: string;
   correctionStatus: AttendanceCorrectionStatus;
   anomalyNote: string;
+  tanggal?: string;
+  jamMasuk?: string | null;
+  jamKeluar?: string | null;
+  statusKehadiran?: string;
+  menitTerlambat?: number;
 }
 
 export interface KpiEvaluationRecord {

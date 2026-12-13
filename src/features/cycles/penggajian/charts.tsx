@@ -31,8 +31,16 @@ export function NetPayTrendChart({
   const padBottom = 34;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
-  const maxY = 2000;
-  const yTicks = [0, 500, 1000, 1500, 2000];
+  const rawMax = Math.max(
+    100,
+    ...series.map((s) => Math.max(s.grossMillions, s.netMillions)),
+  );
+  const step = rawMax <= 200 ? 50 : rawMax <= 500 ? 100 : rawMax <= 1000 ? 250 : 500;
+  const maxY = Math.ceil(rawMax / step) * step;
+  const yTicks = [0, step, step * 2, step * 3, step * 4].filter(
+    (v) => v <= maxY,
+  );
+  if (yTicks[yTicks.length - 1] < maxY) yTicks.push(maxY);
 
   if (!canViewAmounts) {
     return (
@@ -41,6 +49,14 @@ export function NetPayTrendChart({
         untuk peran <strong>HR, Keuangan, Akuntansi, dan Auditor</strong>.
         Jumlah personel pada periode {activePeriod.name}:{" "}
         <strong>{activePeriod.employeeCount} karyawan</strong>.
+      </div>
+    );
+  }
+
+  if (series.length === 0) {
+    return (
+      <div className={styles.drawerNotice} role="status">
+        Belum ada data penggajian di database untuk ditampilkan pada grafik tren.
       </div>
     );
   }
@@ -377,7 +393,13 @@ export function AttendanceOvertimeBreakdown({
   records: readonly AttendanceRecord[];
   periodLabel: string;
 }) {
+  const totalDaysPresent = records.reduce((acc, r) => acc + r.daysPresent, 0);
   const totalRegularHours = records.reduce((acc, r) => acc + r.hoursWorked, 0);
+  const totalLateMinutes = records.reduce(
+    (acc, r) => acc + (r.menitTerlambat ?? 0),
+    0,
+  );
+  const totalLeaveDays = records.reduce((acc, r) => acc + r.leaveDays, 0);
   const totalOvertimeHours = records.reduce(
     (acc, r) => acc + r.overtimeHours,
     0,
@@ -417,34 +439,32 @@ export function AttendanceOvertimeBreakdown({
     <>
       <div className={styles.kpiGrid}>
         <article className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>Jam Kerja Reguler Terdata</span>
+          <span className={styles.kpiLabel}>Kehadiran &amp; Jam Kerja</span>
           <strong className={styles.kpiValue}>
-            {totalRegularHours.toLocaleString("id-ID")} jam
+            {totalDaysPresent} hari hadir · {totalRegularHours.toLocaleString("id-ID")} jam
           </strong>
           <span className={styles.kpiHint}>
-            Rekap presensi periode {periodLabel} ({records.length} catatan)
+            {records.length} log presensi pada periode {periodLabel}
           </span>
         </article>
         <article className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>Total Jam Lembur (SPKL)</span>
+          <span className={styles.kpiLabel}>Keterlambatan &amp; Izin/Cuti</span>
           <strong className={styles.kpiValue}>
-            {totalOvertimeHours.toLocaleString("id-ID")} jam
+            {totalLateMinutes.toLocaleString("id-ID")} menit · {totalLeaveDays} hari
           </strong>
           <span className={styles.kpiHint}>
-            Dasar perhitungan komponen upah lembur pada gaji bruto
+            Akumulasi menit terlambat dan hari cuti/izin/alpha
           </span>
         </article>
         <article className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>Status Koreksi &amp; Verifikasi</span>
+          <span className={styles.kpiLabel}>Lembur (SPKL) &amp; Gate Payroll</span>
           <strong className={styles.kpiValue}>
-            {pendingCorrectionCount === 0
-              ? "Semua Valid"
-              : `${pendingCorrectionCount} perlu tinjauan`}
+            {totalOvertimeHours.toLocaleString("id-ID")} jam lembur
           </strong>
           <span className={styles.kpiHint}>
             {pendingCorrectionCount === 0
-              ? "Siap diintegrasikan ke perhitungan gaji"
-              : "Menunggu verifikasi atasan / HRD (UC-07)"}
+              ? "Semua log terverifikasi — siap generate payroll"
+              : `${pendingCorrectionCount} log belum terverifikasi (wajib valid sebelum payroll)`}
           </span>
         </article>
       </div>

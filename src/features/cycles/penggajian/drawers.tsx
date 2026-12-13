@@ -733,39 +733,24 @@ export function AttendanceReviewDrawer({
   user: User;
   onVerifyAttendance: (
     recordId: string,
-    hoursWorked: number,
-    overtimeHours: number,
+    status: "Terverifikasi" | "Ditolak",
     note: string,
   ) => void;
 }) {
-  const [hoursInput, setHoursInput] = useState("168");
-  const [overtimeInput, setOvertimeInput] = useState("12");
-  const [resolutionNote, setResolutionNote] = useState("");
-  const [prevId, setPrevId] = useState<string | null>(null);
-
-  if (record && record.id !== prevId) {
-    setPrevId(record.id);
-    setHoursInput(String(record.hoursWorked));
-    setOvertimeInput(String(record.overtimeHours));
-    setResolutionNote(
-      "Log mesin presensi dan SPKL telah dicocokkan oleh Supervisor & HRD; dinyatakan valid untuk penggajian.",
-    );
-  }
+  const [resolutionNote, setResolutionNote] = useState(
+    "Log kehadiran harian telah diperiksa dan dinyatakan sesuai.",
+  );
 
   if (!record) return null;
 
   const canReview = canReviewAttendance(user);
   const needsReview = record.correctionStatus !== "Terverifikasi";
 
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  function handleDecision(status: "Terverifikasi" | "Ditolak") {
     if (!record || !canReview) return;
-    const hw = Math.max(0, Number(hoursInput) || record.hoursWorked);
-    const ot = Math.max(0, Number(overtimeInput) || record.overtimeHours);
     onVerifyAttendance(
       record.id,
-      hw,
-      ot,
+      status,
       resolutionNote.trim() || record.anomalyNote,
     );
     onOpenChange(false);
@@ -776,7 +761,7 @@ export function AttendanceReviewDrawer({
       open={!!record}
       onOpenChange={onOpenChange}
       title={`${record.code} — ${record.employeeName}`}
-      description={`Rekap Kehadiran & Lembur (${record.employeeCode} · ${record.department})`}
+      description={`Catatan Presensi Harian (${record.employeeCode} · ${record.department})`}
     >
       <div className={styles.drawerStack}>
         <div className={styles.drawerSection}>
@@ -786,68 +771,47 @@ export function AttendanceReviewDrawer({
           </div>
           <div className={styles.metaGrid}>
             <div className={styles.metaItem}>
-              <span>Shift Kerja</span>
+              <span>Tanggal &amp; Shift</span>
               <strong>{record.shiftLabel}</strong>
             </div>
             <div className={styles.metaItem}>
-              <span>Hari Hadir / Izin</span>
+              <span>Jam Masuk – Keluar</span>
               <strong>
-                {record.daysPresent} hari hadir · {record.leaveDays} hari
-                izin/cuti
+                {record.jamMasuk ?? "—"} – {record.jamKeluar ?? "—"} (
+                {record.hoursWorked} jam)
               </strong>
             </div>
             <div className={styles.metaItem}>
-              <span>Jam Kerja Reguler</span>
-              <strong>{record.hoursWorked} jam</strong>
+              <span>Status Kehadiran &amp; Telat</span>
+              <strong>
+                {record.statusKehadiran ?? (record.daysPresent > 0 ? "Hadir" : "Izin/Cuti")}
+                {(record.menitTerlambat ?? 0) > 0
+                  ? ` · Terlambat ${record.menitTerlambat} menit`
+                  : " · Tepat waktu"}
+              </strong>
             </div>
             <div className={styles.metaItem}>
-              <span>Jam Lembur &amp; Ref SPKL</span>
+              <span>Lembur &amp; Ref SPKL</span>
               <strong>
                 {record.overtimeHours} jam ({record.spklReference})
               </strong>
             </div>
           </div>
           <p style={{ margin: 0, fontSize: 13, color: "#36476a" }}>
-            <strong>Catatan Verifikasi:</strong> {record.anomalyNote}
+            <strong>Ringkasan Log:</strong> {record.anomalyNote}
           </p>
         </div>
 
         {needsReview ? (
-          <form onSubmit={handleSubmit} className={styles.drawerForm}>
+          <div className={styles.drawerForm}>
             {!canReview && (
               <div className={styles.drawerNotice} role="status">
-                Verifikasi koreksi absensi dan SPKL diotorisasi untuk{" "}
-                <strong>Atasan Langsung / Supervisor &amp; HRD</strong>.
+                Verifikasi absensi (UC-07) diotorisasi untuk{" "}
+                <strong>HR Payroll / Supervisor</strong> (<code>attendance:write</code>).
               </div>
             )}
-            <div className={styles.metaGrid}>
-              <label>
-                Jam Kerja Terverifikasi
-                <input
-                  type="number"
-                  min={0}
-                  max={240}
-                  value={hoursInput}
-                  onChange={(e) => setHoursInput(e.target.value)}
-                  disabled={!canReview}
-                  required
-                />
-              </label>
-              <label>
-                Jam Lembur (SPKL) Disahkan
-                <input
-                  type="number"
-                  min={0}
-                  max={80}
-                  value={overtimeInput}
-                  onChange={(e) => setOvertimeInput(e.target.value)}
-                  disabled={!canReview}
-                  required
-                />
-              </label>
-            </div>
             <label>
-              Catatan Penyelesaian Koreksi (UC-07)
+              Catatan Verifikasi Absensi (UC-07)
               <textarea
                 rows={2}
                 value={resolutionNote}
@@ -864,14 +828,23 @@ export function AttendanceReviewDrawer({
                 Tutup
               </button>
               <button
-                type="submit"
+                type="button"
+                className={styles.secondaryButton}
+                disabled={!canReview}
+                onClick={() => handleDecision("Ditolak")}
+              >
+                Tolak
+              </button>
+              <button
+                type="button"
                 className={styles.primaryButton}
                 disabled={!canReview}
+                onClick={() => handleDecision("Terverifikasi")}
               >
-                Setujui &amp; Verifikasi Absensi
+                Setujui &amp; Verifikasi
               </button>
             </div>
-          </form>
+          </div>
         ) : (
           <div className={styles.drawerActions}>
             <button

@@ -140,6 +140,7 @@ export function ProductionOrderDetailDrawer({
   onOpenChange,
   user,
   onReviewMaterials,
+  onConfirmMaterials,
   onReleaseOrder,
   onOpenBatch,
 }: {
@@ -147,16 +148,21 @@ export function ProductionOrderDetailDrawer({
   onOpenChange: (open: boolean) => void;
   user: User;
   onReviewMaterials: (orderId: string, note: string) => void;
+  onConfirmMaterials?: (orderId: string, note: string) => void;
   onReleaseOrder: (orderId: string) => void;
   onOpenBatch: (batchNumber: string) => void;
 }) {
   const [reviewNote, setReviewNote] = useState(
     "Kebutuhan kekurangan bahan telah diverifikasi; pengajuan FPBB diteruskan ke Gudang RM & Purchasing.",
   );
+  const [confirmNote, setConfirmNote] = useState(
+    "Bahan baku dan kemasan dari Gudang RM sudah tersedia dan siap diserahkan ke lini produksi.",
+  );
 
   if (!order) return null;
 
   const canReviewMaterials = can(user, "production_orders:write");
+  const canConfirmMaterials = can(user, "requests:verify");
   const canReleaseOrder = can(user, "production_orders:write");
 
   const hasShortage = order.materials.some((m) => m.shortQty > 0);
@@ -365,8 +371,52 @@ export function ProductionOrderDetailDrawer({
           </>
         )}
 
-        {(order.status === "Dirilis ke produksi" ||
-          order.status === "Menunggu bahan (FPBB)") && (
+        {order.status === "Menunggu bahan (FPBB)" && (
+          <div className={styles.drawerForm}>
+            {!canConfirmMaterials && (
+              <div className={styles.drawerNotice} role="status">
+                Tindakan <strong>Konfirmasi Bahan Tersedia (ACC FPBB)</strong>{" "}
+                diotorisasi untuk peran{" "}
+                <strong>Warehouse / Gudang di Siklus Pengeluaran</strong>{" "}
+                (<code>requests:verify</code>). Akun Anda saat ini bersifat
+                hanya-baca untuk tahap ini.
+              </div>
+            )}
+            <label>
+              Catatan Konfirmasi Ketersediaan Bahan (PPIC)
+              <textarea
+                rows={2}
+                value={confirmNote}
+                onChange={(e) => setConfirmNote(e.target.value)}
+                disabled={!canConfirmMaterials}
+              />
+            </label>
+            <div className={styles.drawerActions}>
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={() => onOpenChange(false)}
+              >
+                Tutup
+              </button>
+              {onConfirmMaterials && (
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  disabled={!canConfirmMaterials}
+                  onClick={() => {
+                    onConfirmMaterials(order.id, confirmNote.trim());
+                    onOpenChange(false);
+                  }}
+                >
+                  Konfirmasi Bahan Tersedia
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {order.status === "Dirilis ke produksi" && (
           <div className={styles.drawerActions}>
             <button
               type="button"
@@ -969,18 +1019,42 @@ export function HppBatchDrawer({
   batch,
   onOpenChange,
   user,
+  onSaveHppCosts,
   onReviewHpp,
 }: {
   batch: ProductionBatchRecord | null;
   onOpenChange: (open: boolean) => void;
   user: User;
+  onSaveHppCosts?: (
+    batchId: string,
+    costs: { material_cost: number; labor_cost: number; overhead_cost: number },
+  ) => void;
   onReviewHpp: (batchId: string, controllerNote: string) => void;
 }) {
   const [noteInput, setNoteInput] = useState(
     "Komponen biaya bahan baku, tenaga kerja langsung, dan overhead pabrik telah diperiksa dan dinyatakan wajar sesuai standar akuntansi biaya.",
   );
+  const [costDraft, setCostDraft] = useState<{
+    batchId: string;
+    material: string;
+    labor: string;
+    overhead: string;
+  } | null>(null);
 
   if (!batch) return null;
+
+  const currentMaterial =
+    costDraft?.batchId === batch.id
+      ? costDraft.material
+      : String(batch.materialCost || 0);
+  const currentLabor =
+    costDraft?.batchId === batch.id
+      ? costDraft.labor
+      : String(batch.laborCost || 0);
+  const currentOverhead =
+    costDraft?.batchId === batch.id
+      ? costDraft.overhead
+      : String(batch.overheadCost || 0);
 
   const canReviewHpp = can(user, "production_costs:review");
   const isReviewable =
@@ -1096,13 +1170,82 @@ export function HppBatchDrawer({
 
         {isReviewable ? (
           <div className={styles.drawerSection}>
-            <h3>Tindakan: Tinjau HPP &amp; Pengesahan Audit Biaya</h3>
+            <h3>Tindakan: Input Biaya &amp; Pengesahan Audit HPP</h3>
             {!canReviewHpp && (
               <div className={styles.drawerNotice} role="status">
-                Tindakan <strong>Tinjau HPP</strong> diotorisasi untuk peran{" "}
-                <strong>Akuntansi (ACCOUNTING)</strong> atau{" "}
+                Tindakan <strong>Input Biaya / Tinjau HPP</strong> diotorisasi
+                untuk peran <strong>Akuntansi (ACCOUNTING)</strong> atau{" "}
                 <strong>Financial Controller (FAM)</strong>. Akun Anda saat ini
                 bersifat hanya-baca.
+              </div>
+            )}
+            {onSaveHppCosts && canReviewHpp && (
+              <div className={styles.drawerForm} style={{ marginBottom: 14 }}>
+                <div className={styles.metaGrid}>
+                  <label>
+                    Biaya Bahan Baku (IDR)
+                    <input
+                      type="number"
+                      min={0}
+                      value={currentMaterial}
+                      onChange={(e) =>
+                        setCostDraft({
+                          batchId: batch.id,
+                          material: e.target.value,
+                          labor: currentLabor,
+                          overhead: currentOverhead,
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    Biaya TKL (IDR)
+                    <input
+                      type="number"
+                      min={0}
+                      value={currentLabor}
+                      onChange={(e) =>
+                        setCostDraft({
+                          batchId: batch.id,
+                          material: currentMaterial,
+                          labor: e.target.value,
+                          overhead: currentOverhead,
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    Biaya Overhead (IDR)
+                    <input
+                      type="number"
+                      min={0}
+                      value={currentOverhead}
+                      onChange={(e) =>
+                        setCostDraft({
+                          batchId: batch.id,
+                          material: currentMaterial,
+                          labor: currentLabor,
+                          overhead: e.target.value,
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className={styles.drawerActions}>
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    onClick={() =>
+                      onSaveHppCosts(batch.id, {
+                        material_cost: Number(currentMaterial) || 0,
+                        labor_cost: Number(currentLabor) || 0,
+                        overhead_cost: Number(currentOverhead) || 0,
+                      })
+                    }
+                  >
+                    Simpan Komponen Biaya
+                  </button>
+                </div>
               </div>
             )}
             <div className={styles.drawerForm}>

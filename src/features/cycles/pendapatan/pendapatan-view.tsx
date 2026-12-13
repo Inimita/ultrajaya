@@ -37,6 +37,8 @@ import {
   TaskDetailDrawer,
   TaskStatusPill,
 } from "./drawers";
+import { PpnInvoicePanel } from "./ppn-invoice-panel";
+import { CycleTaxJournalPanel } from "../cycle-tax-journal-panel";
 import styles from "./pendapatan.module.css";
 
 function normalizeTab(raw?: string): PendapatanTab {
@@ -424,6 +426,8 @@ export function PendapatanView({
                 </table>
               </div>
             </section>
+
+            <PpnInvoicePanel />
           </>
         )}
 
@@ -611,6 +615,8 @@ export function PendapatanView({
                 </table>
               </div>
             </section>
+
+            <PpnInvoicePanel />
           </>
         )}
 
@@ -797,8 +803,12 @@ export function PendapatanView({
                 </table>
               </div>
             </section>
+
+            <PpnInvoicePanel />
           </>
         )}
+
+        <CycleTaxJournalPanel cycle="pendapatan" />
       </div>
 
       <CreateOrderDrawer

@@ -1,8 +1,12 @@
-export default function TaxPage() {
+import { requireUser } from "@/lib/auth/session";
+import { TaxOverviewPanel } from "@/features/tax/tax-overview-panel";
+
+export default async function TaxPage() {
+  await requireUser("/tax");
+
   return (
-    <section>
-      <h1>Pajak</h1>
-      <p>Modul pajak belum tersedia.</p>
-    </section>
+    <main style={{ padding: "24px", maxWidth: "1200px", margin: "0 auto" }}>
+      <TaxOverviewPanel />
+    </main>
   );
 }
