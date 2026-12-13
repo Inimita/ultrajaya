@@ -1,23 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Search } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { RefreshCw, Search } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
 import { can } from "@/lib/auth/permissions";
 import foundationStyles from "@/components/foundation.module.css";
 import { CycleTaxJournalPanel } from "../cycle-tax-journal-panel";
 import {
-  INITIAL_GOODS_RECEIPTS,
-  INITIAL_PURCHASE_ORDERS,
-  INITIAL_PURCHASE_REQUESTS,
-  INITIAL_RFQS,
-  INITIAL_SUPPLIERS,
-  INITIAL_VENDOR_INVOICES,
-  PENGELUARAN_PERIOD_DATASETS,
   PENGELUARAN_TABS,
   PURCHASING_DOC_OPTIONS,
-  SUMMARY_FOLLOW_UPS,
-  TODAY_TASK_QUEUE,
   actionLabelForPo,
   actionLabelForReceipt,
   actionLabelForRequest,
@@ -40,9 +31,29 @@ import {
   type RequestStatus,
   type RfqRecord,
   type RfqStatus,
+  type SupplierRecord,
   type VendorInvoiceRecord,
   type VendorInvoiceStatus,
 } from "./data";
+import {
+  buildPengeluaranSummaryBundle,
+  extractItems,
+  mapFakturToVendorInvoice,
+  mapPemasokToSupplier,
+  mapPenerimaanToReceipt,
+  mapPermintaanToRequest,
+  mapPoRowToRecord,
+  mapRfqRowToRecord,
+  type BahanDbRow,
+  type FakturPemasokDbRow,
+  type PemasokDbRow,
+  type PembayaranDbRow,
+  type PenerimaanDbRow,
+  type PermintaanBahanDbRow,
+  type PoDbRow,
+  type RfqDbRow,
+  type TransaksiUtangDbRow,
+} from "./be-mappers";
 import {
   PayablesAgingBars,
   PengeluaranTrendChart,
@@ -123,10 +134,18 @@ export function PengeluaranView({
     "ALL" | VendorInvoiceStatus
   >("ALL");
 
-  // Domain state
-  const [requests, setRequests] = useState<PurchaseRequestRecord[]>(() => [
-    ...INITIAL_PURCHASE_REQUESTS,
-  ]);
+  // Domain state (fetched from Backend API)
+  const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
+  const [rawMaterials, setRawMaterials] = useState<BahanDbRow[]>([]);
+  const [rawRequests, setRawRequests] = useState<PermintaanBahanDbRow[]>([]);
+  const [requests, setRequests] = useState<PurchaseRequestRecord[]>([]);
+  const [rawUtangByFaktur, setRawUtangByFaktur] = useState<
+    Record<string, number>
+  >({});
+  const [payments, setPayments] = useState<PembayaranDbRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [syncError, setSyncError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [pendingProdOrders, setPendingProdOrders] = useState<
     Array<{
       id_order: string;
@@ -145,55 +164,189 @@ export function PengeluaranView({
     null,
   );
   const canVerifyFpbb = can(user, "requests:verify");
+  const [rfqs, setRfqs] = useState<RfqRecord[]>([]);
+  const [orders, setOrders] = useState<PurchaseOrderRecord[]>([]);
+  const [receipts, setReceipts] = useState<GoodsReceiptRecord[]>([]);
+  const [invoices, setInvoices] = useState<VendorInvoiceRecord[]>([]);
+  const [extraPaidThisSession, setExtraPaidThisSession] = useState(0);
 
-  const fetchPendingProdOrders = useCallback(async () => {
+  const loadPengeluaranBundle = useCallback(async () => {
+    setSyncError("");
     try {
-      const res = await fetch("/api/backend/produksi/orders", {
-        cache: "no-store",
-      });
-      if (!res.ok) return;
-      const json = (await res.json()) as {
-        data?: Array<{
-          id_order: string;
-          status_order?: string;
-          tanggal_order?: string | null;
-          target_quantity?: number | null;
-          planning_note?: string | null;
-          fpbb_reference?: string | null;
-          rencana_produksi?: {
-            bom?: {
-              products?: { product_name?: string | null } | null;
+      const [
+        pemasokRes,
+        bahanRes,
+        reqRes,
+        rfqRes,
+        poRes,
+        grnRes,
+        invRes,
+        utangRes,
+        payRes,
+        prodOrdRes,
+      ] = await Promise.all([
+        fetch("/api/backend/siklus-pengeluaran/pemasok", { cache: "no-store" }),
+        fetch("/api/backend/siklus-pengeluaran/bahan", { cache: "no-store" }),
+        fetch("/api/backend/siklus-pengeluaran/permintaan-bahan", {
+          cache: "no-store",
+        }),
+        fetch("/api/backend/siklus-pengeluaran/rfq", { cache: "no-store" }),
+        fetch("/api/backend/siklus-pengeluaran/pesanan-pembelian", {
+          cache: "no-store",
+        }),
+        fetch("/api/backend/siklus-pengeluaran/penerimaan-barang", {
+          cache: "no-store",
+        }),
+        fetch("/api/backend/siklus-pengeluaran/faktur-pemasok", {
+          cache: "no-store",
+        }),
+        fetch("/api/backend/siklus-pengeluaran/transaksi-utang", {
+          cache: "no-store",
+        }),
+        fetch("/api/backend/siklus-pengeluaran/pembayaran", {
+          cache: "no-store",
+        }),
+        fetch("/api/backend/produksi/orders", { cache: "no-store" }),
+      ]);
+
+      const pemasokRows = pemasokRes.ok
+        ? extractItems<PemasokDbRow>(await pemasokRes.json())
+        : [];
+      const bahanRows = bahanRes.ok
+        ? extractItems<BahanDbRow>(await bahanRes.json())
+        : [];
+      const reqRows = reqRes.ok
+        ? extractItems<PermintaanBahanDbRow>(await reqRes.json())
+        : [];
+      const rfqRows = rfqRes.ok
+        ? extractItems<RfqDbRow>(await rfqRes.json())
+        : [];
+      const poRows = poRes.ok ? extractItems<PoDbRow>(await poRes.json()) : [];
+      const grnRows = grnRes.ok
+        ? extractItems<PenerimaanDbRow>(await grnRes.json())
+        : [];
+      const invRows = invRes.ok
+        ? extractItems<FakturPemasokDbRow>(await invRes.json())
+        : [];
+      const utangRows = utangRes.ok
+        ? extractItems<TransaksiUtangDbRow>(await utangRes.json())
+        : [];
+      const payRows = payRes.ok
+        ? extractItems<PembayaranDbRow>(await payRes.json())
+        : [];
+
+      const mappedSuppliers = pemasokRows.map(mapPemasokToSupplier);
+      const supMap = new Map<number, SupplierRecord>();
+      pemasokRows.forEach((p, idx) =>
+        supMap.set(p.pemasok_id, mappedSuppliers[idx]),
+      );
+
+      const bahanMap = new Map<number, BahanDbRow>();
+      bahanRows.forEach((b) => bahanMap.set(b.bahan_id, b));
+
+      const mappedRequests = reqRows.map((r) =>
+        mapPermintaanToRequest(r, bahanMap),
+      );
+      const reqMap = new Map<number, PurchaseRequestRecord>();
+      reqRows.forEach((r, idx) =>
+        reqMap.set(r.permintaan_id, mappedRequests[idx]),
+      );
+
+      const mappedRfqs = rfqRows.map((r) =>
+        mapRfqRowToRecord(r, supMap, reqMap),
+      );
+      const rfqMap = new Map<number, RfqRecord>();
+      rfqRows.forEach((r, idx) => rfqMap.set(r.rfq_id, mappedRfqs[idx]));
+
+      const mappedPos = poRows.map((p) =>
+        mapPoRowToRecord(p, supMap, bahanMap, reqMap, rfqMap),
+      );
+      const poMap = new Map<number, PurchaseOrderRecord>();
+      poRows.forEach((p, idx) => poMap.set(p.po_id, mappedPos[idx]));
+
+      const mappedGrns = grnRows.map((g) =>
+        mapPenerimaanToReceipt(g, poMap, bahanMap),
+      );
+
+      const utangMap = new Map<number, TransaksiUtangDbRow>();
+      const utangIdRecord: Record<string, number> = {};
+      for (const u of utangRows) {
+        utangMap.set(u.faktur_id, u);
+        const uid = u.utang_id ?? u.id_utang;
+        if (uid) utangIdRecord[String(u.faktur_id)] = uid;
+      }
+
+      const mappedInvoices = invRows.map((f) =>
+        mapFakturToVendorInvoice(f, supMap, utangMap),
+      );
+
+      setSuppliers(mappedSuppliers);
+      setRawMaterials(bahanRows);
+      setRawRequests(reqRows);
+      setRequests(mappedRequests);
+      setRfqs(mappedRfqs);
+      setOrders(mappedPos);
+      setReceipts(mappedGrns);
+      setInvoices(mappedInvoices);
+      setRawUtangByFaktur(utangIdRecord);
+      setPayments(payRows);
+
+      if (prodOrdRes.ok) {
+        const prodJson = (await prodOrdRes.json()) as {
+          data?: Array<{
+            id_order: string;
+            status_order?: string;
+            tanggal_order?: string | null;
+            target_quantity?: number | null;
+            planning_note?: string | null;
+            fpbb_reference?: string | null;
+            rencana_produksi?: {
+              bom?: {
+                products?: { product_name?: string | null } | null;
+              } | null;
             } | null;
-          } | null;
-        }>;
-      };
-      const pending = (json.data ?? [])
-        .filter((o) => o.status_order === "Menunggu bahan (FPBB)")
-        .map((o) => ({
-          id_order: o.id_order,
-          tanggal_order: o.tanggal_order ?? null,
-          target_quantity: o.target_quantity ?? null,
-          planning_note: o.planning_note ?? null,
-          fpbb_reference: o.fpbb_reference ?? null,
-          rencana_produksi: o.rencana_produksi ?? null,
-        }));
-      setPendingProdOrders(pending);
+          }>;
+        };
+        setPendingProdOrders(
+          (prodJson.data ?? [])
+            .filter((o) => o.status_order === "Menunggu bahan (FPBB)")
+            .map((o) => ({
+              id_order: o.id_order,
+              tanggal_order: o.tanggal_order ?? null,
+              target_quantity: o.target_quantity ?? null,
+              planning_note: o.planning_note ?? null,
+              fpbb_reference: o.fpbb_reference ?? null,
+              rencana_produksi: o.rencana_produksi ?? null,
+            })),
+        );
+      }
+
+      if (!pemasokRes.ok && !reqRes.ok && !poRes.ok) {
+        setSyncError("Sebagian data siklus pengeluaran gagal dimuat dari backend.");
+      }
     } catch {
-      // Abaikan jika backend belum aktif
+      setSyncError("Gagal terhubung ke backend siklus pengeluaran.");
+    } finally {
+      setLoading(false);
     }
   }, []);
+
+  const refreshPengeluaranBundle = useCallback(async () => {
+    setLoading(true);
+    await loadPengeluaranBundle();
+  }, [loadPengeluaranBundle]);
 
   useEffect(() => {
     let cancelled = false;
     Promise.resolve().then(() => {
       if (!cancelled) {
-        void fetchPendingProdOrders();
+        void loadPengeluaranBundle();
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [fetchPendingProdOrders]);
+  }, [loadPengeluaranBundle]);
 
   async function handleAccOrderBahan(orderId: string) {
     if (!canVerifyFpbb) return;
@@ -216,7 +369,7 @@ export function PengeluaranView({
       if (!res.ok) {
         throw new Error(json.message ?? "Gagal mengonfirmasi bahan (ACC FPBB).");
       }
-      await fetchPendingProdOrders();
+      await loadPengeluaranBundle();
       window.alert(
         `Order ${orderId} berhasil di-ACC Warehouse dan diteruskan ke status Siap dirilis.`,
       );
@@ -228,17 +381,6 @@ export function PengeluaranView({
       setConfirmingOrderId(null);
     }
   }
-  const [rfqs, setRfqs] = useState<RfqRecord[]>(() => [...INITIAL_RFQS]);
-  const [orders, setOrders] = useState<PurchaseOrderRecord[]>(() => [
-    ...INITIAL_PURCHASE_ORDERS,
-  ]);
-  const [receipts, setReceipts] = useState<GoodsReceiptRecord[]>(() => [
-    ...INITIAL_GOODS_RECEIPTS,
-  ]);
-  const [invoices, setInvoices] = useState<VendorInvoiceRecord[]>(() => [
-    ...INITIAL_VENDOR_INVOICES,
-  ]);
-  const [extraPaidThisSession, setExtraPaidThisSession] = useState(0);
 
   // Drawer open states
   const [suppliersOpen, setSuppliersOpen] = useState(false);
@@ -324,20 +466,28 @@ export function PengeluaranView({
     }
   }
 
-  // Computed live payables snapshot
+  // Computed live payables snapshot & Ringkasan bundle
   const payablesSnapshot = computePayablesSnapshot(
     invoices,
     payablesDate,
     extraPaidThisSession,
   );
 
-  // Period dataset with live open payables & session payment adjustments
-  const baseDataset = PENGELUARAN_PERIOD_DATASETS[period];
-  const livePeriodDataset = {
-    ...baseDataset,
-    vendorPayment: baseDataset.vendorPayment + extraPaidThisSession,
-    openPayables: payablesSnapshot.totalOpenPayables,
-  };
+  const summaryBundle = useMemo(
+    () =>
+      buildPengeluaranSummaryBundle({
+        period,
+        payablesDate,
+        requests,
+        rfqs,
+        orders,
+        receipts,
+        invoices,
+        payments,
+      }),
+    [period, payablesDate, requests, rfqs, orders, receipts, invoices, payments],
+  );
+  const livePeriodDataset = summaryBundle.periodDataset;
 
   // Filtered lists for Pembelian
   const queryText = purchasingSearch.trim().toLowerCase();
@@ -420,8 +570,8 @@ export function PengeluaranView({
   const selectedInvoice =
     invoices.find((i) => i.id === selectedInvoiceId) ?? null;
 
-  // Mutation handlers
-  function handleCreateRequest(input: {
+  // Mutation handlers (terhubung ke Backend API)
+  async function handleCreateRequest(input: {
     materialId: string;
     materialName: string;
     quantity: number;
@@ -433,109 +583,134 @@ export function PengeluaranView({
     priority: RequestPriority;
     purpose: string;
   }) {
-    const nextSeq = 191 + requests.length;
-    const number = `FPBB-261116-0${nextSeq}`;
-    const newReq: PurchaseRequestRecord = {
-      id: `fpbb_261116_0${nextSeq}`,
-      number,
-      materialId: input.materialId,
-      materialName: input.materialName,
-      quantity: input.quantity,
-      unit: input.unit,
-      warehouseName: "Bandung RM",
-      availableStock: input.availableStock,
-      minimumStock: input.minimumStock,
-      productionRef: input.productionRef,
-      requiredDateLabel: input.requiredDateLabel,
-      createdDateLabel: "16 Nov 2026",
-      priority: input.priority,
-      status: "Menunggu verifikasi",
-      purpose: input.purpose,
-      verificationNote: "Baru diajukan oleh Produksi; menunggu verifikasi stok Gudang.",
-    };
-    setRequests((prev) => [newReq, ...prev]);
+    setActionError("");
+    const matchedMat =
+      rawMaterials.find(
+        (m) =>
+          String(m.bahan_id) === input.materialId ||
+          m.kode_bahan === input.materialId ||
+          m.nama_bahan.toLowerCase() === input.materialName.toLowerCase(),
+      ) ?? rawMaterials[0];
+    if (!matchedMat) {
+      setActionError("Data master bahan dari backend belum tersedia.");
+      return;
+    }
+    const prioritas =
+      input.priority === "Mendesak"
+        ? "Darurat"
+        : input.priority === "Tinggi"
+          ? "Tinggi"
+          : "Normal";
+    try {
+      const res = await fetch("/api/backend/siklus-pengeluaran/permintaan-bahan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tanggal_dibutuhkan: new Date().toISOString().slice(0, 10),
+          no_perintah_produksi: input.productionRef || null,
+          departemen: "Produksi",
+          alasan: input.purpose || "Kebutuhan produksi",
+          prioritas,
+          details: [
+            {
+              bahan_id: matchedMat.bahan_id,
+              jumlah: input.quantity,
+              satuan: input.unit,
+            },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal membuat FPBB.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat membuat FPBB.");
+    }
   }
 
-  function handleVerifyRequest(
+  async function handleVerifyRequest(
     requestId: string,
     outcome: "Terverifikasi" | "Stok mencukupi",
     note: string,
   ) {
-    setRequests((prev) =>
-      prev.map((req) =>
-        req.id === requestId
-          ? {
-              ...req,
-              status: outcome,
-              verificationNote: note,
-            }
-          : req,
-      ),
-    );
+    setActionError("");
+    const rawReq = rawRequests.find((r) => String(r.permintaan_id) === requestId);
+    const req = requests.find((r) => r.id === requestId);
+    const details = (rawReq?.details ?? []).map((d) => ({
+      detail_permintaan_id: d.detail_permintaan_id,
+      stok_tersedia:
+        outcome === "Stok mencukupi"
+          ? Math.max(Number(d.jumlah), Number(d.stok_tersedia ?? d.jumlah))
+          : Number(d.stok_tersedia ?? 0),
+    }));
+    if (details.length === 0) {
+      setActionError("Detail FPBB tidak ditemukan untuk verifikasi.");
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/permintaan-bahan/${encodeURIComponent(requestId)}/verify`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            layak_diproses: outcome === "Terverifikasi",
+            details,
+            catatan_perubahan: note || req?.verificationNote || null,
+          }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal memverifikasi FPBB.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat verifikasi FPBB.");
+    }
   }
 
-  function handleCreateRfq(input: {
+  async function handleCreateRfq(input: {
     requestId: string;
     dueDateLabel: string;
     invitedSupplierIds: string[];
   }) {
-    const req = requests.find((r) => r.id === input.requestId);
-    if (!req) return;
-    const nextSeq = 17 + rfqs.length;
-    const rfqNumber = `RFQ-261116-00${nextSeq}`;
-    const defaultPrice =
-      req.unit === "L" ? 8_000 : req.unit === "kg" ? 19_800 : 120;
-    const sup =
-      INITIAL_SUPPLIERS.find((s) => s.id === input.invitedSupplierIds[0]) ??
-      INITIAL_SUPPLIERS[0];
-
-    const newRfq: RfqRecord = {
-      id: `rfq_261116_00${nextSeq}`,
-      number: rfqNumber,
-      requestId: req.id,
-      requestNumber: req.number,
-      materialId: req.materialId,
-      materialName: req.materialName,
-      quantity: req.quantity,
-      unit: req.unit,
-      dueDateLabel: input.dueDateLabel,
-      createdDateLabel: "16 Nov 2026",
-      status: "Menunggu penawaran",
-      offers: [
-        {
-          id: `off_${nextSeq}_1`,
-          quotationNumber: `QUOTE-261116-00${nextSeq}`,
-          supplierId: sup.id,
-          supplierName: sup.name,
-          unitPrice: defaultPrice,
-          totalPrice: defaultPrice * req.quantity,
-          leadTimeDays: 2,
-          validUntilLabel: "30 Nov 2026",
-          paymentTerms: `Net ${sup.paymentTermsDays} Hari`,
-          qualityScore: 95,
-          deliveryScore: 95,
-          priceScore: 94,
-          overallScore: 94.7,
-          qualificationStatus: sup.qualificationStatus,
-          riskLevel: sup.riskLevel,
-          evaluationNotes: "Penawaran awal tercatat; menunggu penawaran pembanding.",
-          isSelected: false,
-        },
-      ],
-    };
-
-    setRfqs((prev) => [newRfq, ...prev]);
-    setRequests((prev) =>
-      prev.map((r) =>
-        r.id === req.id
-          ? { ...r, status: "Sudah dibuat RFQ", linkedRfqNumber: rfqNumber }
-          : r,
-      ),
-    );
-    setDocType("rfq");
+    setActionError("");
+    const supplierId = Number(input.invitedSupplierIds[0] ?? suppliers[0]?.id);
+    if (!supplierId) {
+      setActionError("Pilih pemasok terlebih dahulu.");
+      return;
+    }
+    const validUntil = new Date(Date.now() + 7 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    try {
+      const res = await fetch("/api/backend/siklus-pengeluaran/rfq", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          permintaan_id: Number(input.requestId),
+          pemasok_id: supplierId,
+          berlaku_sampai: validUntil,
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal membuat RFQ.");
+        return;
+      }
+      await loadPengeluaranBundle();
+      setDocType("rfq");
+    } catch {
+      setActionError("Gagal terhubung ke server saat membuat RFQ.");
+    }
   }
 
-  function handleRecordOffer(
+  async function handleRecordOffer(
     rfqId: string,
     offerInput: {
       supplierId: string;
@@ -544,63 +719,73 @@ export function PengeluaranView({
       evaluationNotes: string;
     },
   ) {
-    const sup =
-      INITIAL_SUPPLIERS.find((s) => s.id === offerInput.supplierId) ??
-      INITIAL_SUPPLIERS[0];
-    setRfqs((prev) =>
-      prev.map((rfq) => {
-        if (rfq.id !== rfqId) return rfq;
-        const newOffer = {
-          id: `off_${rfq.id}_${rfq.offers.length + 1}`,
-          quotationNumber: `QUOTE-261116-00${30 + rfq.offers.length}`,
-          supplierId: sup.id,
-          supplierName: sup.name,
-          unitPrice: offerInput.unitPrice,
-          totalPrice: offerInput.unitPrice * rfq.quantity,
-          leadTimeDays: offerInput.leadTimeDays,
-          validUntilLabel: "05 Des 2026",
-          paymentTerms: `Net ${sup.paymentTermsDays} Hari`,
-          qualityScore: 90,
-          deliveryScore: 89,
-          priceScore: 91,
-          overallScore: 90.0,
-          qualificationStatus: sup.qualificationStatus,
-          riskLevel: sup.riskLevel,
-          evaluationNotes: offerInput.evaluationNotes,
-          isSelected: false,
-        };
-        return {
-          ...rfq,
-          status: "Perlu evaluasi",
-          offers: [...rfq.offers, newOffer],
-        };
-      }),
-    );
+    const rfq = rfqs.find((r) => r.id === rfqId);
+    if (!rfq) return;
+    setActionError("");
+    try {
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/rfq/${encodeURIComponent(rfqId)}/offers`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            nilai_penawaran: offerInput.unitPrice * Math.max(1, rfq.quantity),
+            tanggal_penawaran: new Date().toISOString().slice(0, 10),
+          }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal mencatat penawaran RFQ.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat mencatat penawaran.");
+    }
   }
 
-  function handleSelectWinningOffer(
+  async function handleSelectWinningOffer(
     rfqId: string,
-    offerId: string,
+    _offerId: string,
     awardReason: string,
   ) {
-    setRfqs((prev) =>
-      prev.map((rfq) => {
-        if (rfq.id !== rfqId) return rfq;
-        return {
-          ...rfq,
-          status: "Pemasok terpilih",
-          selectedOfferId: offerId,
-          awardReason,
-          offers: rfq.offers.map((o) => ({
-            ...o,
-            isSelected: o.id === offerId,
-          })),
-        };
-      }),
-    );
+    setActionError("");
+    try {
+      await fetch(
+        `/api/backend/siklus-pengeluaran/rfq/${encodeURIComponent(rfqId)}/evaluate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            skor_evaluasi: 92,
+            dasar_pemilihan: awardReason,
+          }),
+        },
+      );
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/rfq/${encodeURIComponent(rfqId)}/select`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status_pemilihan: "Terpilih",
+            dasar_pemilihan: awardReason,
+          }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal memilih pemenang RFQ.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat memilih pemenang RFQ.");
+    }
   }
 
-  function handleCreatePo(input: {
+  async function handleCreatePo(input: {
     rfqId?: string;
     supplierId: string;
     materialName: string;
@@ -610,75 +795,55 @@ export function PengeluaranView({
     paymentTerms: string;
     deliveryTerms: string;
   }) {
-    const sup =
-      INITIAL_SUPPLIERS.find((s) => s.id === input.supplierId) ??
-      INITIAL_SUPPLIERS[0];
+    setActionError("");
     const linkedRfq = rfqs.find((r) => r.id === input.rfqId);
-    const nextSeq = 47 + orders.length;
-    const poNumber = `PO-261116-00${nextSeq}`;
-    const totalAmount = input.quantity * input.unitPrice;
-
-    const newPo: PurchaseOrderRecord = {
-      id: `po_261116_00${nextSeq}`,
-      number: poNumber,
-      supplierId: sup.id,
-      supplierName: sup.name,
-      requestNumber: linkedRfq?.requestNumber ?? "FPBB-261114-0190",
-      rfqNumber: linkedRfq?.number ?? "RFQ-KONTRAK",
-      dateLabel: "16 Nov 2026",
-      warehouseName: "Bandung RM",
-      paymentTerms: input.paymentTerms,
-      deliveryTerms: input.deliveryTerms,
-      totalAmount,
-      approvalStageLabel: "Manajer Pengadaan",
-      status: "Menunggu persetujuan",
-      revision: 1,
-      createdByUserId: user.id,
-      createdByName: `${user.name} (${user.role})`,
-      notes: `PO baru diterbitkan dari ${linkedRfq?.number ?? "kontrak pengadaan"} dan menunggu persetujuan berjenjang.`,
-      lines: [
-        {
-          id: `pol_${nextSeq}_1`,
-          materialName: input.materialName,
-          quantity: input.quantity,
-          unit: input.unit,
-          unitPrice: input.unitPrice,
-          totalPrice: totalAmount,
-        },
-      ],
-      approvalSteps: [
-        {
-          id: `step_${nextSeq}_1`,
-          sequence: 1,
-          roleTitle: "Manajer Pengadaan",
-          actorName: "Dimas Saputra",
-          status: "Menunggu",
-          timestampLabel: "Menunggu persetujuan",
-          note: "Verifikasi kesesuaian kuotasi dan anggaran.",
-        },
-        {
-          id: `step_${nextSeq}_2`,
-          sequence: 2,
-          roleTitle: "Manajer Keuangan",
-          actorName: "Sinta Maharani",
-          status: "Berikutnya",
-          timestampLabel: "Setelah Manajer Pengadaan",
-          note: "Otorisasi keuangan.",
-        },
-      ],
-    };
-
-    setOrders((prev) => [newPo, ...prev]);
-    if (linkedRfq) {
-      setRfqs((prev) =>
-        prev.map((r) =>
-          r.id === linkedRfq.id
-            ? { ...r, status: "PO diterbitkan", linkedPoNumber: poNumber }
-            : r,
-        ),
-      );
+    const matchedMat =
+      rawMaterials.find(
+        (m) =>
+          String(m.bahan_id) === linkedRfq?.materialId ||
+          m.nama_bahan.toLowerCase() === input.materialName.toLowerCase(),
+      ) ?? rawMaterials[0];
+    if (!matchedMat) {
+      setActionError("Master bahan belum tersedia untuk membuat PO.");
+      return;
     }
-    setDocType("po");
+    try {
+      const res = await fetch(
+        "/api/backend/siklus-pengeluaran/pesanan-pembelian",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            rfq_id: input.rfqId ? Number(input.rfqId) : null,
+            permintaan_id: linkedRfq?.requestId
+              ? Number(linkedRfq.requestId)
+              : null,
+            pemasok_id: Number(input.supplierId),
+            tanggal_pengiriman: new Date(Date.now() + 5 * 86_400_000)
+              .toISOString()
+              .slice(0, 10),
+            alamat_pengiriman: "Gudang Bandung RM",
+            termin_pembayaran: input.paymentTerms || "Net 30 Hari",
+            details: [
+              {
+                bahan_id: matchedMat.bahan_id,
+                jumlah: input.quantity,
+                harga_satuan: input.unitPrice,
+              },
+            ],
+          }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal membuat PO.");
+        return;
+      }
+      await loadPengeluaranBundle();
+      setDocType("po");
+    } catch {
+      setActionError("Gagal terhubung ke server saat membuat PO.");
+    }
   }
 
   function handleCreatePoFromRfq(rfqId: string) {
@@ -687,7 +852,7 @@ export function PengeluaranView({
     const win =
       targetRfq.offers.find((o) => o.isSelected) ?? targetRfq.offers[0];
     if (!win) return;
-    handleCreatePo({
+    void handleCreatePo({
       rfqId: targetRfq.id,
       supplierId: win.supplierId,
       materialName: targetRfq.materialName,
@@ -699,43 +864,48 @@ export function PengeluaranView({
     });
   }
 
-  function handleApprovePo(poId: string, note: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Disetujui",
-              approvalStageLabel: "Disetujui Penuh",
-              notes: `PO telah disetujui (${note}). Siap dikirim resmi ke pemasok.`,
-              approvalSteps: po.approvalSteps.map((s) => ({
-                ...s,
-                status: "Disetujui",
-                timestampLabel:
-                  s.status === "Disetujui"
-                    ? s.timestampLabel
-                    : "16 Nov 2026, 12:15 WIB",
-                note: s.status === "Disetujui" ? s.note : note,
-              })),
-            }
-          : po,
-      ),
-    );
+  async function handleApprovePo(poId: string, note: string) {
+    setActionError("");
+    try {
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/pesanan-pembelian/${encodeURIComponent(poId)}/approval`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keputusan: "Disetujui", alasan: note }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal menyetujui PO.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat menyetujui PO.");
+    }
   }
 
-  function handleRequestRevisionPo(poId: string, reason: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Perlu revisi",
-              approvalStageLabel: "Dikembalikan untuk Revisi",
-              notes: `Perlu revisi: ${reason}`,
-            }
-          : po,
-      ),
-    );
+  async function handleRequestRevisionPo(poId: string, reason: string) {
+    setActionError("");
+    try {
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/pesanan-pembelian/${encodeURIComponent(poId)}/approval`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keputusan: "Perlu Revisi", alasan: reason }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal meminta revisi PO.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat meminta revisi PO.");
+    }
   }
 
   function handleResubmitRevisedPo(poId: string, note: string) {
@@ -746,7 +916,6 @@ export function PengeluaranView({
               ...po,
               status: "Menunggu persetujuan",
               revision: po.revision + 1,
-              approvalStageLabel: "Manajer Keuangan",
               notes: note,
             }
           : po,
@@ -754,119 +923,111 @@ export function PengeluaranView({
     );
   }
 
-  function handleSendPoToVendor(poId: string) {
-    setOrders((prev) =>
-      prev.map((po) =>
-        po.id === poId
-          ? {
-              ...po,
-              status: "Dikirim ke pemasok",
-              approvalStageLabel: "Selesai",
-              notes:
-                "PO resmi telah dikirimkan kepada pemasok; menunggu kedatangan barang di Gudang.",
-            }
-          : po,
-      ),
-    );
+  async function handleSendPoToVendor(poId: string) {
+    setActionError("");
+    try {
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/pesanan-pembelian/${encodeURIComponent(poId)}/send`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal mengirim PO ke pemasok.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat mengirim PO.");
+    }
   }
 
-  function handleRecordReceipt(input: {
+  async function handleRecordReceipt(input: {
     poId: string;
     receivedQty: number;
     deliveryNoteNumber: string;
     batchNumber: string;
     storageLocation: string;
   }) {
+    setActionError("");
     const po = orders.find((p) => p.id === input.poId);
-    if (!po) return;
-    const firstLine = po.lines[0];
-    if (!firstLine) return;
-    const nextSeq = 71 + receipts.length;
-    const grnNumber = `GRN-261116-00${nextSeq}`;
-
-    const newReceipt: GoodsReceiptRecord = {
-      id: `grn_261116_00${nextSeq}`,
-      number: grnNumber,
-      poId: po.id,
-      poNumber: po.number,
-      supplierId: po.supplierId,
-      supplierName: po.supplierName,
-      dateLabel: "16 Nov 2026",
-      deliveryNoteNumber: input.deliveryNoteNumber,
-      warehouseName: po.warehouseName,
-      qcStatus: "Menunggu Inspeksi",
-      qcNotes:
-        "Barang fisik baru diterima di dermaga gudang; menunggu pemeriksaan kualitas oleh tim QC.",
-      lines: [
+    const firstLine = po?.lines[0];
+    const matchedMat =
+      rawMaterials.find(
+        (m) =>
+          m.nama_bahan.toLowerCase() ===
+          (firstLine?.materialName ?? "").toLowerCase(),
+      ) ?? rawMaterials[0];
+    if (!po || !matchedMat) {
+      setActionError("PO atau master bahan tidak ditemukan.");
+      return;
+    }
+    try {
+      const res = await fetch(
+        "/api/backend/siklus-pengeluaran/penerimaan-barang",
         {
-          id: `grnl_${nextSeq}_1`,
-          materialName: firstLine.materialName,
-          unit: firstLine.unit,
-          orderedQty: firstLine.quantity,
-          receivedQty: input.receivedQty,
-          acceptedQty: 0,
-          heldQty: 0,
-          unitPrice: firstLine.unitPrice,
-          batchNumber: input.batchNumber,
-          storageLocation: input.storageLocation,
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            po_id: Number(input.poId),
+            tanggal_penerimaan: new Date().toISOString().slice(0, 10),
+            details: [
+              {
+                bahan_id: matchedMat.bahan_id,
+                jumlah_diterima: input.receivedQty,
+              },
+            ],
+          }),
         },
-      ],
-      qcChecks: [
-        {
-          parameter: "Pemeriksaan Fisik & Segel Kemasan",
-          result: "Menunggu verifikasi petugas QC",
-          passed: true,
-        },
-        {
-          parameter: "Uji Spesifikasi Mutu Laboratorium",
-          result: "Menunggu hasil uji sampel",
-          passed: true,
-        },
-      ],
-    };
-
-    setReceipts((prev) => [newReceipt, ...prev]);
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal mencatat penerimaan barang.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat mencatat penerimaan.");
+    }
   }
 
-  function handleCompleteInspection(
+  async function handleCompleteInspection(
     receiptId: string,
     acceptedQty: number,
     heldQty: number,
     qcNotes: string,
   ) {
-    setReceipts((prev) =>
-      prev.map((rcpt) => {
-        if (rcpt.id !== receiptId) return rcpt;
-        const nextStatus: QcStatus = heldQty > 0 ? "Ditahan" : "Lolos QC";
-        return {
-          ...rcpt,
-          qcStatus: nextStatus,
-          qcInspector: `${user.name} (QC)`,
-          qcNotes,
-          lines: rcpt.lines.map((line, idx) =>
-            idx === 0
-              ? {
-                  ...line,
-                  acceptedQty,
-                  heldQty,
-                  holdReason:
-                    heldQty > 0
-                      ? `${formatQty(heldQty, line.unit)} ditahan di area karantina sesuai temuan QC.`
-                      : undefined,
-                }
-              : line,
-          ),
-          qcChecks: rcpt.qcChecks.map((chk) => ({
-            ...chk,
-            result:
-              heldQty > 0
-                ? `${formatQty(acceptedQty, rcpt.lines[0]?.unit ?? "unit")} lolos, ${formatQty(heldQty, rcpt.lines[0]?.unit ?? "unit")} ditahan`
-                : "Memenuhi standar mutu Ultrajaya (100% Lolos)",
-            passed: heldQty === 0,
-          })),
-        };
-      }),
-    );
+    setActionError("");
+    const rcpt = receipts.find((r) => r.id === receiptId);
+    const firstLine = rcpt?.lines[0];
+    if (!firstLine) return;
+    try {
+      const res = await fetch(
+        `/api/backend/siklus-pengeluaran/penerimaan-barang/${encodeURIComponent(receiptId)}/qc`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status_qc: heldQty > 0 ? "Ditahan" : "Lolos QC",
+            catatan_selisih: qcNotes,
+            details: [
+              {
+                detail_penerimaan_id: Number(firstLine.id),
+                jumlah_lolos: acceptedQty,
+                jumlah_ditolak: heldQty,
+              },
+            ],
+          }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal menyimpan hasil inspeksi QC.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat menyimpan QC.");
+    }
   }
 
   function handleMatchInvoice(invoiceId: string) {
@@ -879,9 +1040,6 @@ export function PengeluaranView({
         return {
           ...inv,
           status: hasMismatch ? "Selisih ditahan" : "Siap dicatat utang",
-          matchingSummary: hasMismatch
-            ? "3-way matching menemukan selisih kuantitas/harga; faktur ditahan untuk peninjauan."
-            : "3-way matching PO, GRN lolos QC, dan invoice vendor dinyatakan cocok 100%; siap dicatat sebagai utang usaha.",
         };
       }),
     );
@@ -889,74 +1047,74 @@ export function PengeluaranView({
 
   function handleResolveDiscrepancy(invoiceId: string, resolutionNote: string) {
     setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        const adjustedRemaining = Math.max(0, inv.remainingAmount - inv.heldAmount);
-        return {
-          ...inv,
-          totalAmount: inv.eligibleAmount,
-          heldAmount: 0,
-          remainingAmount: adjustedRemaining,
-          status: inv.apJournalNumber ? "Siap dibayar" : "Siap dicatat utang",
-          discrepancyResolutionNote: resolutionNote,
-          matchingSummary: `Selisih telah diselesaikan melalui Debit Memo: ${resolutionNote}`,
-          lines: inv.lines.map((l) => ({
-            ...l,
-            invoiceBilledQty: l.grnAcceptedQty,
-            invoiceUnitPrice: l.poUnitPrice,
-            billedSubtotal: l.eligibleSubtotal,
-            discrepancyType: "NONE",
-            discrepancyAmount: 0,
-            discrepancyNote:
-              "Telah disesuaikan ke nilai layak bayar melalui Nota Potongan (Debit Memo).",
-          })),
-        };
-      }),
+      prev.map((inv) =>
+        inv.id === invoiceId
+          ? {
+              ...inv,
+              status: "Siap dicatat utang",
+              discrepancyResolutionNote: resolutionNote,
+            }
+          : inv,
+      ),
     );
   }
 
-  function handleRecordPayable(invoiceId: string) {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        return {
-          ...inv,
-          status: "Siap dibayar",
-          apJournalNumber: inv.apJournalNumber ?? "JRN-261116-0021",
-          matchingSummary:
-            "Utang usaha dan jurnal persediaan bahan baku (JRN-261116-0021) telah dibukukan. Siap diproses pembayaran oleh Treasury.",
-        };
-      }),
-    );
+  async function handleRecordPayable(invoiceId: string) {
+    setActionError("");
+    try {
+      const res = await fetch(
+        "/api/backend/siklus-pengeluaran/transaksi-utang",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ faktur_id: Number(invoiceId) }),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal mencatat transaksi utang.");
+        return;
+      }
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat mencatat utang.");
+    }
   }
 
-  function handleProcessPayment(
+  async function handleProcessPayment(
     invoiceId: string,
     paidAmount: number,
     bankAccount: string,
     bankRef: string,
   ) {
-    setExtraPaidThisSession((prev) => prev + paidAmount);
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        const nextPaid = inv.paidAmount + paidAmount;
-        const nextRemaining = Math.max(0, inv.remainingAmount - paidAmount);
-        const nextStatus: VendorInvoiceStatus =
-          nextRemaining === 0 ? "Lunas" : inv.status;
-        return {
-          ...inv,
-          paidAmount: nextPaid,
-          remainingAmount: nextRemaining,
-          status: nextStatus,
-          lastPaymentNumber: "PV-261116-0048",
-          matchingSummary:
-            nextRemaining === 0
-              ? `Pembayaran lunas Rp${new Intl.NumberFormat("id-ID").format(paidAmount)} melalui ${bankAccount} (${bankRef}) tercatat pada PV-261116-0048.`
-              : `Pembayaran sebagian ${formatRupiahCompact(paidAmount)} (${bankRef}) tercatat; sisa saldo terutang ${formatRupiahCompact(nextRemaining)}.`,
-        };
-      }),
-    );
+    setActionError("");
+    const utangId = rawUtangByFaktur[invoiceId];
+    if (!utangId) {
+      setActionError("Transaksi utang belum tercatat untuk faktur ini.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/backend/siklus-pengeluaran/pembayaran", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          utang_id: utangId,
+          tanggal_pembayaran: new Date().toISOString().slice(0, 10),
+          jumlah_bayar: paidAmount,
+          metode_pembayaran: bankAccount || "Transfer Bank",
+          referensi_bank: bankRef || `REF-${Date.now()}`,
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { message?: string };
+        setActionError(err.message ?? "Gagal memproses pembayaran.");
+        return;
+      }
+      setExtraPaidThisSession((prev) => prev + paidAmount);
+      await loadPengeluaranBundle();
+    } catch {
+      setActionError("Gagal terhubung ke server saat memproses pembayaran.");
+    }
   }
 
   // Counts for Pembelian document selector badges
@@ -973,8 +1131,36 @@ export function PengeluaranView({
   return (
     <section className={styles.page}>
       <header className={foundationStyles.banner}>
-        <h1>{activeTabMeta.bannerTitle}</h1>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%" }}>
+          <h1>{activeTabMeta.bannerTitle}</h1>
+          <button
+            type="button"
+            className={styles.secondaryButton}
+            onClick={() => void refreshPengeluaranBundle()}
+            disabled={loading}
+            title="Muat ulang data siklus pengeluaran dari backend"
+          >
+            <RefreshCw size={16} aria-hidden />
+            {loading ? "Memuat..." : "Muat Ulang"}
+          </button>
+        </div>
       </header>
+
+      {(syncError || actionError) && (
+        <div
+          role="alert"
+          style={{
+            padding: "10px 14px",
+            borderRadius: 10,
+            background: "#fee2e2",
+            color: "#991b1b",
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          {actionError || syncError}
+        </div>
+      )}
 
       <div
         className={styles.tabBar}
@@ -1082,31 +1268,39 @@ export function PengeluaranView({
                   <h2 className={styles.cardTitle}>Perlu Ditindaklanjuti</h2>
                 </div>
                 <ul className={styles.followUpList}>
-                  {SUMMARY_FOLLOW_UPS.map((item) => (
-                    <li className={styles.followUpItem} key={item.id}>
-                      <div className={styles.followUpContent}>
-                        <span className={styles.followUpText}>
-                          {item.label}
-                        </span>
-                        <span className={styles.followUpSubtext}>
-                          {item.sublabel}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className={styles.textLink}
-                        onClick={() =>
-                          handleOpenDocumentByRef(
-                            item.targetTab,
-                            item.reference,
-                            item.targetDocType,
-                          )
-                        }
-                      >
-                        {item.actionLabel}
-                      </button>
+                  {summaryBundle.followUps.length === 0 ? (
+                    <li className={styles.followUpItem}>
+                      <span className={styles.followUpSubtext}>
+                        Tidak ada tindak lanjut tertunda di database.
+                      </span>
                     </li>
-                  ))}
+                  ) : (
+                    summaryBundle.followUps.map((item) => (
+                      <li className={styles.followUpItem} key={item.id}>
+                        <div className={styles.followUpContent}>
+                          <span className={styles.followUpText}>
+                            {item.label}
+                          </span>
+                          <span className={styles.followUpSubtext}>
+                            {item.sublabel}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className={styles.textLink}
+                          onClick={() =>
+                            handleOpenDocumentByRef(
+                              item.targetTab,
+                              item.reference,
+                              item.targetDocType,
+                            )
+                          }
+                        >
+                          {item.actionLabel}
+                        </button>
+                      </li>
+                    ))
+                  )}
                 </ul>
               </section>
             </div>
@@ -1132,27 +1326,34 @@ export function PengeluaranView({
                     </tr>
                   </thead>
                   <tbody>
-                    {TODAY_TASK_QUEUE.map((row) => (
-                      <tr key={row.id}>
-                        <td>
-                          <span className={styles.cellPrimary}>{row.task}</span>
+                    {summaryBundle.taskQueue.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className={styles.emptyRow}>
+                          Tidak ada antrean tugas terbuka dari database.
                         </td>
-                        <td>
-                          <button
-                            type="button"
-                            className={styles.docLink}
-                            onClick={() =>
-                              handleOpenDocumentByRef(
-                                row.targetTab,
-                                row.reference,
-                                row.targetDocType,
-                              )
-                            }
-                          >
-                            {row.reference}
-                          </button>
-                        </td>
-                        <td>
+                      </tr>
+                    ) : (
+                      summaryBundle.taskQueue.map((row) => (
+                        <tr key={row.id}>
+                          <td>
+                            <span className={styles.cellPrimary}>{row.task}</span>
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className={styles.docLink}
+                              onClick={() =>
+                                handleOpenDocumentByRef(
+                                  row.targetTab,
+                                  row.reference,
+                                  row.targetDocType,
+                                )
+                              }
+                            >
+                              {row.reference}
+                            </button>
+                          </td>
+                          <td>
                           <span>{row.stageLabel}</span>
                           <span className={styles.cellSub}>
                             {row.ownerRole}
@@ -1177,7 +1378,7 @@ export function PengeluaranView({
                           </button>
                         </td>
                       </tr>
-                    ))}
+                    )))}
                   </tbody>
                 </table>
               </div>
@@ -2216,7 +2417,7 @@ export function PengeluaranView({
       <SuppliersDrawer
         open={suppliersOpen}
         onOpenChange={setSuppliersOpen}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
       />
 
       <CreateRequestDrawer
@@ -2244,7 +2445,7 @@ export function PengeluaranView({
         onOpenChange={setCreateRfqOpen}
         user={user}
         verifiedRequests={requests.filter((r) => r.status === "Terverifikasi")}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
         initialRequestId={createRfqInitialReqId}
         onCreateRfq={handleCreateRfq}
       />
@@ -2255,7 +2456,7 @@ export function PengeluaranView({
           if (!open) setSelectedRfqId(null);
         }}
         user={user}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
         onRecordOffer={handleRecordOffer}
         onSelectWinningOffer={handleSelectWinningOffer}
         onCreatePoFromRfq={handleCreatePoFromRfq}
@@ -2266,7 +2467,7 @@ export function PengeluaranView({
         onOpenChange={setCreatePoOpen}
         user={user}
         rfqsReadyForPo={rfqs.filter((r) => r.status === "Pemasok terpilih")}
-        suppliers={INITIAL_SUPPLIERS}
+        suppliers={suppliers}
         onCreatePo={handleCreatePo}
       />
 
