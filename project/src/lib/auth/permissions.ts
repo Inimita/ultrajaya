@@ -182,6 +182,12 @@ export const DUTY_CATALOG = [
   },
   { key: "kpi:write", cycle: "penggajian", label: "Tinjau KPI", roles: HR },
   {
+    key: "kpi:validate",
+    cycle: "penggajian",
+    label: "Validasi evaluasi kinerja",
+    roles: HR,
+  },
+  {
     key: "payroll:calculate",
     cycle: "penggajian",
     label: "Hitung penggajian",

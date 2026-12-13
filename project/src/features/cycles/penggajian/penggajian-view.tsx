@@ -57,6 +57,8 @@ import {
   SubStageStatusPill,
   TaskStatusPill,
 } from "./drawers";
+import { Uc10EvaluasiPanel } from "./uc10-evaluasi-panel";
+import { Pph21PayrollPanel } from "./pph21-payroll-panel";
 import styles from "./penggajian.module.css";
 
 export function PenggajianView({
@@ -951,146 +953,10 @@ export function PenggajianView({
                 </section>
               </>
             ) : (
-              <section className={styles.card}>
-                <div className={styles.cardHeader}>
-                  <div className={styles.cardHeaderStack}>
-                    <h2 className={styles.cardTitle}>
-                      Evaluasi Kinerja (KPI) — {selectedPeriodLabel}
-                    </h2>
-                    <p className={styles.cardSubtitle}>
-                      Hasil KPI hanya dimasukkan ke perhitungan gaji bila skema
-                      jabatan berhak atas insentif, status Disahkan, dan skor ≥
-                      80.
-                    </p>
-                  </div>
-                  <div className={styles.headerControls}>
-                    <label className={styles.searchBox}>
-                      <Search aria-hidden />
-                      <span className="sr-only">
-                        Cari evaluasi KPI atau karyawan
-                      </span>
-                      <input
-                        type="search"
-                        value={kpiSearch}
-                        onChange={(e) => setKpiSearch(e.target.value)}
-                        placeholder="Cari kode KPI, nama, atau departemen"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div
-                  className={styles.tableWrap}
-                  role="region"
-                  tabIndex={0}
-                  aria-label="Evaluasi Kinerja KPI"
-                >
-                  <table>
-                    <thead>
-                      <tr>
-                        <th scope="col">ID KPI &amp; Karyawan</th>
-                        <th scope="col">Indikator &amp; Realisasi</th>
-                        <th scope="col">Skor KPI</th>
-                        <th scope="col">Dampak ke Gaji</th>
-                        <th scope="col">Status Tinjauan</th>
-                        <th scope="col">Aksi</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {periodKpi.length === 0 ? (
-                        <tr>
-                          <td colSpan={6} className={styles.emptyRow}>
-                            Belum ada evaluasi KPI pada periode{" "}
-                            {selectedPeriodLabel}.
-                          </td>
-                        </tr>
-                      ) : (
-                        periodKpi.map((ev) => {
-                          const emp = employees.find(
-                            (e) => e.id === ev.employeeId,
-                          );
-                          const incentiveAmt = emp
-                            ? calculateKpiIncentiveAmount(emp.baseSalary, ev)
-                            : 0;
-                          const needsReview =
-                            ev.reviewStatus === "Perlu Ditinjau";
-
-                          return (
-                            <tr key={ev.id}>
-                              <td>
-                                <button
-                                  type="button"
-                                  className={styles.recordLink}
-                                  onClick={() => setSelectedKpiId(ev.id)}
-                                >
-                                  <span className={styles.recordLinkCode}>
-                                    {ev.code} · {ev.employeeName}
-                                  </span>
-                                  <span className={styles.recordLinkSub}>
-                                    {ev.employeeCode} · {ev.department}
-                                  </span>
-                                </button>
-                              </td>
-                              <td>
-                                <div style={{ fontWeight: 600 }}>
-                                  {ev.keyIndicator}
-                                </div>
-                                <span className={styles.cellNote}>
-                                  {ev.achievementSummary}
-                                </span>
-                              </td>
-                              <td className={styles.tabular}>
-                                <strong>{ev.score}/100</strong>
-                                <span className={styles.cellNote}>
-                                  {ev.gradeLabel}
-                                </span>
-                              </td>
-                              <td className={styles.tabular}>
-                                {!ev.incentiveEligible ? (
-                                  <span className={styles.cellNote}>
-                                    Non-insentif (tunjangan tetap)
-                                  </span>
-                                ) : ev.reviewStatus !== "Disahkan" ? (
-                                  <span className={styles.cellNote}>
-                                    Menunggu pengesahan ({ev.incentiveRatePct}%)
-                                  </span>
-                                ) : canSeeComp ? (
-                                  <>
-                                    <strong>
-                                      {formatRupiahFull(incentiveAmt)}
-                                    </strong>
-                                    <span className={styles.cellNote}>
-                                      Insentif {ev.incentiveRatePct}% gaji pokok
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span>Insentif {ev.incentiveRatePct}%</span>
-                                )}
-                              </td>
-                              <td>
-                                <KpiStatusPill status={ev.reviewStatus} />
-                              </td>
-                              <td>
-                                {needsReview && canReviewEval ? (
-                                  <button
-                                    type="button"
-                                    className={styles.textLink}
-                                    onClick={() => setSelectedKpiId(ev.id)}
-                                  >
-                                    Tinjau KPI
-                                  </button>
-                                ) : (
-                                  <span className={styles.mutedDash}>—</span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+              <Uc10EvaluasiPanel
+                periode={selectedPeriodKey}
+                onPeriodeChange={(p) => selectPeriod(p as PayrollPeriodKey)}
+              />
             )}
           </>
         )}
@@ -1470,6 +1336,11 @@ export function PenggajianView({
                 </div>
               </div>
             </section>
+
+            <Pph21PayrollPanel
+              user={user}
+              selectedPeriodKey={selectedPeriodKey}
+            />
           </>
         )}
       </div>

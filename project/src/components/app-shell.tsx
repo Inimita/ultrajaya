@@ -53,6 +53,12 @@ function Navigation({
       visible: true,
     },
     {
+      path: "/evaluasi",
+      label: "Evaluasi Kinerja",
+      icon: FileText,
+      visible: true,
+    },
+    {
       path: "/settings",
       label: "Pengaturan",
       icon: Settings,
