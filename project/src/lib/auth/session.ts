@@ -11,10 +11,12 @@ import type {
   User,
   CycleAssignment,
 } from "@/shared/contracts/auth";
+import type { CycleKey } from "@/shared/cycles";
 
 import { roleSchema } from "@/shared/contracts/auth";
 import {
   authorize,
+  isEligible,
   validateAssignments,
   type Permission,
 } from "./permissions";
@@ -114,21 +116,35 @@ export const getCurrentUser = cache(async (): Promise<User | null> => {
 
     const assignments: CycleAssignment[] = [];
 
-    for (const assignment of data.assignments) {
+    const rawAssignments = data.assignments as Array<{
+      cycle: unknown;
+      duties: unknown;
+    }>;
+
+    for (const assignment of rawAssignments) {
       if (
-        !VALID_CYCLES.includes(assignment.cycle) ||
-        !Array.isArray(assignment.duties) ||
-        !assignment.duties.every(
-          (duty: unknown) => typeof duty === "string",
-        )
+        typeof assignment.cycle !== "string" ||
+        !VALID_CYCLES.includes(
+          assignment.cycle as (typeof VALID_CYCLES)[number],
+        ) ||
+        !Array.isArray(assignment.duties)
       ) {
-        return null;
+        continue;
       }
 
-      assignments.push({
-        cycle: assignment.cycle,
-        duties: assignment.duties,
-      });
+      const cycle = assignment.cycle as CycleKey;
+      const duties = assignment.duties.filter(
+        (duty): duty is string =>
+          typeof duty === "string" &&
+          isEligible(parsedRole.data, cycle, duty),
+      );
+
+      if (duties.length > 0) {
+        assignments.push({
+          cycle,
+          duties: [...new Set(duties)],
+        });
+      }
     }
 
     if (!validateAssignments(parsedRole.data, assignments)) {
