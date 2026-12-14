@@ -15,3 +15,11 @@ Read docs/PROJECT_CONTRACT.md, docs/DESIGN_SYSTEM.md and docs/handoffs/agent-1.m
 ## Current deployed architecture
 
 Read docs/BACKEND_HANDOFF.md and docs/handoffs/final-frontend.md first. The application is database-independent and uses five roles with cycle/duty assignments. The previous SQLite implementation is archived outside this application under ../archive/sqlite/ and excluded from deployment. Do not restore historical seed/migration commands or old roles into the active frontend.
+
+<!-- BEGIN:nextjs-agent-upgrade -->
+
+## Next.js upgrade reminders
+
+Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
+
+<!-- END:nextjs-agent-upgrade -->
