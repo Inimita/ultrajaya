@@ -392,6 +392,15 @@ export function buildSummaryDataset(
 ): SummarySeriesDataset {
   const labels = PERIOD_BUCKET_LABELS[period];
   const byProd = PRODUCT_SERIES_BY_PERIOD[period];
+  // alert("BUILD SUMMARY DATASET TERPANGGIL");
+  console.log("DEBUG SOURCE CHART:", {
+  period,
+  byProd,
+  productIds:
+    product === "ALL"
+      ? ["PRD-FC1L", "PRD-COK250", "PRD-TK300", "PRD-KI250"]
+      : [product],
+});
   const productIds: Exclude<ProductFilterOption, "ALL">[] =
     product === "ALL"
       ? ["PRD-FC1L", "PRD-COK250", "PRD-TK300", "PRD-KI250"]
@@ -662,7 +671,34 @@ export const INITIAL_PRODUCTION_ORDERS: readonly ProductionOrderRecord[] = [
   },
 ];
 
-type ProductionOrderApiRecord = Record<string, unknown>;
+type ProductionOrderApiRecord = {
+  id_order: string;
+  tanggal_order?: string | null;
+  target_quantity: number | string;
+  status_order: string;
+  planning_note?: string | null;
+  fpbb_reference?: string | null;
+  linked_batch_number?: string | null;
+  rencana_produksi?: {
+    bom?: {
+      products?: {
+        product_id?: number | string;
+        product_name?: string;
+      } | null;
+      detail_bom?: {
+        id_detail_bom: number;
+        jumlah_kebutuhan: number | string;
+        satuan: string;
+        bahan?: {
+          bahan_id: number;
+          nama_bahan: string;
+          satuan: string;
+          stok_saat_ini: number | string;
+        } | null;
+      }[];
+    } | null;
+  } | null;
+};
 
 const PRODUCTION_ORDER_STATUSES: ProductionOrderStatus[] = [
   "Kekurangan bahan", "Menunggu bahan (FPBB)", "Siap dirilis", "Dirilis ke produksi",
@@ -714,55 +750,191 @@ function formatApiDate(value?: string): string | undefined {
   return new Intl.DateTimeFormat("id-ID", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" }).format(parsed);
 }
 
-export function mapProductionOrderFromApi(raw: unknown): ProductionOrderRecord | null {
+
+export function mapProductionOrderFromApi(
+  raw: unknown,
+): ProductionOrderRecord | null {
   const item = nestedRecord(raw);
+
   const id = readString(item, "id_order", "id", "order_id");
   if (!id) return null;
-  const fallback = INITIAL_PRODUCTION_ORDERS.find((entry) => entry.id === id || entry.number === id);
-  const plan = nestedRecord(item.rencana_produksi ?? item.production_plan);
+
+  const fallback = INITIAL_PRODUCTION_ORDERS.find(
+    (entry) => entry.id === id || entry.number === id,
+  );
+
+  const plan = nestedRecord(
+    item.rencana_produksi ?? item.production_plan,
+  );
   const bom = nestedRecord(plan.bom ?? plan.boms);
-  const productRecord = nestedRecord(bom.products ?? bom.product ?? plan.products ?? item.product);
-  const productName = readString(productRecord, "product_name", "nama_produk", "name") ?? readString(item, "product_name", "nama_produk") ?? fallback?.productName;
-  const productCode = readString(productRecord, "product_code", "kode_produk", "product_id") ?? readString(item, "product_code", "kode_produk");
-  const product = PRODUCT_CATALOG.find((entry) => entry.name.toLowerCase() === (productName ?? "").toLowerCase() || entry.id === productCode);
+
+  const productRecord = nestedRecord(
+    bom.products ?? bom.product ?? plan.products ?? item.product,
+  );
+
+  const productName =
+    readString(productRecord, "product_name", "nama_produk", "name") ??
+    readString(item, "product_name", "nama_produk") ??
+    fallback?.productName;
+
+  const productCode =
+    readString(productRecord, "product_code", "kode_produk", "product_id") ??
+    readString(item, "product_code", "kode_produk");
+
+  const product = PRODUCT_CATALOG.find(
+    (entry) =>
+      entry.name.toLowerCase() === (productName ?? "").toLowerCase() ||
+      entry.id === productCode,
+  );
+
   if (!product) return null;
+
   const statusRaw = readString(item, "status_order", "status");
-  if (!statusRaw || !PRODUCTION_ORDER_STATUSES.includes(statusRaw as ProductionOrderStatus)) return null;
-  const materialRows = item.materials ?? item.bahan ?? item.detail_bahan;
-  const materials: OrderMaterialRequirement[] = Array.isArray(materialRows) ? materialRows.map((entry, index) => {
-    const material = nestedRecord(entry);
-    const requiredQty = readNumber(material, "required_qty", "required_quantity", "kebutuhan") ?? 0;
-    const availableQty = readNumber(material, "available_qty", "available_stock", "stok_tersedia") ?? 0;
-    const rawUnit = readString(material, "unit", "satuan");
-    const unit: OrderMaterialRequirement["unit"] = rawUnit === "L" || rawUnit === "pcs" ? rawUnit : "kg";
-    return {
-      materialId: readString(material, "material_id", "id_bahan", "id_material", "id") ?? `material-${index}`,
-      code: readString(material, "material_code", "kode_bahan", "kode_material", "code") ?? `MAT-${index + 1}`,
-      name: readString(material, "material_name", "nama_bahan", "nama_material", "name") ?? "Bahan baku",
-      unit, requiredQty, availableQty,
-      shortQty: readNumber(material, "short_qty", "shortage_qty", "kekurangan") ?? Math.max(0, requiredQty - availableQty),
-    };
-  }) : fallback?.materials ?? [];
+
+  if (
+    !statusRaw ||
+    !PRODUCTION_ORDER_STATUSES.includes(
+      statusRaw as ProductionOrderStatus,
+    )
+  ) {
+    return null;
+  }
+
+  // Ambil detail bahan langsung dari relasi BOM di BE.
+  const detailBom = Array.isArray(bom.detail_bom)
+    ? bom.detail_bom
+    : [];
+
+  const materials: OrderMaterialRequirement[] = detailBom.length
+    ? detailBom.map((entry, index) => {
+        const detail = nestedRecord(entry);
+        const bahan = nestedRecord(detail.bahan);
+
+        const requiredPerUnit =
+          readNumber(detail, "jumlah_kebutuhan") ?? 0;
+
+        const plannedQty =
+          readNumber(item, "target_quantity", "planned_qty") ?? 0;
+
+        const requiredQty = requiredPerUnit * plannedQty;
+
+        const availableQty =
+          readNumber(bahan, "stok_saat_ini") ?? 0;
+
+        const rawUnit =
+          readString(detail, "satuan") ??
+          readString(bahan, "satuan");
+
+        const unit: OrderMaterialRequirement["unit"] =
+          rawUnit === "L" || rawUnit === "pcs" ? rawUnit : "kg";
+
+        const materialId =
+          readString(bahan, "bahan_id") ??
+          readString(detail, "id_detail_bom") ??
+          `material-${index}`;
+
+        return {
+          materialId,
+          code: `RM-${String(materialId).padStart(3, "0")}`,
+          name:
+            readString(bahan, "nama_bahan") ??
+            "Bahan baku",
+          unit,
+          requiredQty,
+          availableQty,
+          shortQty: Math.max(0, requiredQty - availableQty),
+        };
+      })
+    : [];
+
+  // Fallback hanya untuk order lama yang belum punya detail BOM dari BE.
+  const finalMaterials =
+    materials.length > 0 ? materials : fallback?.materials ?? [];
+
+  const tanggalOrder = readString(
+    item,
+    "tanggal_order",
+    "schedule_date",
+    "tanggal_produksi",
+  );
+
+  const periode = readString(plan, "periode");
+
+  const hasDemoFallback =
+    Boolean(fallback) &&
+    (
+      !detailBom.length ||
+      !readString(item, "mps_code", "kode_mps") ||
+      !readString(item, "production_line", "lini_produksi") ||
+      !readString(item, "shift", "shift_label") ||
+      !readString(item, "warehouse_name", "nama_gudang")
+    );
+
   return {
     id,
     number: id,
-    mpsCode: readString(item, "mps_code", "kode_mps") ?? fallback?.mpsCode ?? "-",
+
+    mpsCode:
+      readString(item, "mps_code", "kode_mps") ??
+      fallback?.mpsCode ??
+      "-",
+
     productId: product.id,
     productName: product.name,
-    productionLine: readString(item, "production_line", "lini_produksi") ?? readString(plan, "production_line", "lini_produksi") ?? fallback?.productionLine ?? product.defaultLine,
-    scheduleDateLabel: formatApiDate(readString(item, "tanggal_order", "schedule_date", "tanggal_produksi")) ?? fallback?.scheduleDateLabel ?? "-",
-    shiftLabel: readString(item, "shift", "shift_label") ?? fallback?.shiftLabel ?? "-",
-    plannedQty: readNumber(item, "target_quantity", "planned_qty", "jumlah_rencana") ?? fallback?.plannedQty ?? 0,
+
+    productionLine:
+      readString(item, "production_line", "lini_produksi") ??
+      readString(plan, "production_line", "lini_produksi") ??
+      fallback?.productionLine ??
+      "-",
+
+    scheduleDateLabel:
+      formatApiDate(tanggalOrder) ??
+      periode ??
+      fallback?.scheduleDateLabel ??
+      "-",
+
+    shiftLabel:
+      readString(item, "shift", "shift_label") ??
+      fallback?.shiftLabel ??
+      "-",
+
+    plannedQty:
+      readNumber(item, "target_quantity", "planned_qty", "jumlah_rencana") ??
+      fallback?.plannedQty ??
+      0,
+
     unit: "karton",
     status: statusRaw as ProductionOrderStatus,
-    warehouseName: readString(item, "warehouse_name", "nama_gudang") ?? fallback?.warehouseName ?? "-",
-    fpbbReference: readString(item, "fpbb_reference", "nomor_fpbb"),
-    linkedBatchNumber: readString(item, "linked_batch_number", "batch_number"),
-    materials,
-    planningNote: readString(item, "planning_note", "catatan_perencanaan") ?? fallback?.planningNote ?? "",
-    isDemoFallback: Boolean(fallback && (!materialRows || !readString(item, "mps_code", "kode_mps") || !readString(item, "production_line", "lini_produksi") || !readString(item, "shift", "shift_label") || !readString(item, "warehouse_name", "nama_gudang"))),
+
+    warehouseName:
+      readString(item, "warehouse_name", "nama_gudang") ??
+      fallback?.warehouseName ??
+      "-",
+
+    fpbbReference: readString(
+      item,
+      "fpbb_reference",
+      "nomor_fpbb",
+    ),
+
+    linkedBatchNumber: readString(
+      item,
+      "linked_batch_number",
+      "batch_number",
+    ),
+
+    materials: finalMaterials,
+
+    planningNote:
+      readString(item, "planning_note", "catatan_perencanaan") ??
+      fallback?.planningNote ??
+      "",
+
+    isDemoFallback: hasDemoFallback,
   };
 }
+
 
 export const INITIAL_MRP_SUMMARY: readonly MrpRequirementItem[] = [
   {
@@ -1449,10 +1621,17 @@ export function mapProductionBatchFromApi(
     "status_persetujuan",
   );
 
+  const hasRecordedCosts = relationExists(costsRaw);
+  const actualQuantity = readNumberOrFallback(
+    item,
+    ["actual_quantity", "actual_qty"],
+    fallback?.actualQty ?? 0,
+  );
+
   const hppAuditStatus: HppAuditStatus =
     hppStatusRaw === "Terverifikasi Audit"
       ? "Terverifikasi Audit"
-      : relationExists(hppRaw)
+      : actualQuantity > 0 && (hasRecordedCosts || relationExists(hppRaw))
         ? "Perlu tinjauan HPP"
         : "Menunggu penyelesaian batch";
 
@@ -1557,11 +1736,7 @@ export function mapProductionBatchFromApi(
       fallback?.plannedQty ??
       0,
 
-    actualQty: readNumberOrFallback(
-      item,
-      ["actual_quantity", "actual_qty"],
-      fallback?.actualQty ?? 0,
-    ),
+    actualQty: actualQuantity,
 
     rejectQty:
       readNumber(item, "reject_qty", "reject_quantity") ??
@@ -1640,30 +1815,51 @@ export function mapProductionBatchFromApi(
 }
 
 
-export function mapMrpRequirementFromApi(raw: unknown, index = 0): MrpRequirementItem {
+
+export function mapMrpRequirementFromApi(
+  raw: unknown,
+  index = 0,
+): MrpRequirementItem {
   const item = nestedRecord(raw);
-  const rawId = readString(item, "id", "materialId", "material_id", "id_bahan", "id_material") ?? "";
-  const rawCode = readString(item, "code", "material_code", "kode_bahan", "kode_material") ?? "";
-  const rawName = readString(item, "name", "material_name", "nama_bahan", "nama_material") ?? "";
-  const matched = INITIAL_MRP_SUMMARY.find((entry) => (!!rawId && (entry.id === rawId || entry.materialId === rawId)) || (!!rawCode && entry.code.toLowerCase() === rawCode.toLowerCase()) || (!!rawName && entry.name.toLowerCase() === rawName.toLowerCase()));
-  const requiredTotal = readNumber(item, "requiredTotal", "required_total", "kebutuhan_total", "total_kebutuhan") ?? matched?.requiredTotal ?? 0;
-  const availableStock = readNumber(item, "availableStock", "available_stock", "stok_tersedia", "available_quantity") ?? matched?.availableStock ?? 0;
-  const shortageQty = readNumber(item, "shortageQty", "shortage_qty", "kekurangan", "jumlah_kekurangan") ?? matched?.shortageQty ?? Math.max(0, requiredTotal - availableStock);
-  const unitRaw = readString(item, "unit", "satuan") ?? matched?.unit ?? "kg";
-  const unit: MrpRequirementItem["unit"] = unitRaw === "L" || unitRaw === "pcs" ? unitRaw : "kg";
-  const statusRaw = readString(item, "status", "status_mrp");
-  const status: MrpRequirementItem["status"] = statusRaw === "FPBB diajukan" || statusRaw === "Kekurangan stok" || statusRaw === "Tersedia lengkap" ? statusRaw : matched?.status ?? (shortageQty > 0 ? "Kekurangan stok" : "Tersedia lengkap");
-  const related = item.affectedOrderNumbers ?? item.affected_order_numbers ?? item.order_terkait;
-  const affectedOrderNumbers = Array.isArray(related) ? related.map((entry) => typeof entry === "string" ? entry : readString(nestedRecord(entry), "id_order", "order_number") ?? "").filter(Boolean) : matched?.affectedOrderNumbers ?? [];
+
+  const id = readString(item, "id_bahan", "id") ?? "";
+  const code = readString(item, "code") ?? "";
+  const name = readString(item, "nama_bahan", "name") ?? "";
+
+  const requiredTotal =
+    readNumber(item, "total_kebutuhan") ?? 0;
+
+  const availableStock =
+    readNumber(item, "stok_tersedia") ?? 0;
+
+  const shortageQty =
+    readNumber(item, "kekurangan") ??
+    Math.max(0, requiredTotal - availableStock);
+
+  const unitRaw = readString(item, "satuan", "unit");
+  const unit: MrpRequirementItem["unit"] =
+    unitRaw === "L" || unitRaw === "pcs" ? unitRaw : "kg";
+
+  const status: MrpRequirementItem["status"] =
+    shortageQty > 0 ? "Kekurangan stok" : "Tersedia lengkap";
+
   return {
-    id: rawId || matched?.id || `mrp-item-${rawCode || index}`,
-    materialId: readString(item, "materialId", "material_id", "id_bahan", "id_material") ?? rawId,
-    code: rawCode || matched?.code || `RM-${index + 1}`,
-    name: rawName || matched?.name || "Bahan Baku",
-    warehouseName: readString(item, "warehouseName", "warehouse_name", "nama_gudang") ?? matched?.warehouseName ?? "-",
-    unit, requiredTotal, availableStock, shortageQty, affectedOrderNumbers,
-    fpbbReference: readString(item, "fpbbReference", "fpbb_reference") ?? matched?.fpbbReference,
+    id: id || `mrp-item-${index}`,
+    materialId: id,
+    code,
+    name,
+    warehouseName: "-",
+    unit,
+    requiredTotal,
+    availableStock,
+    shortageQty,
+    affectedOrderNumbers: Array.isArray(item.order_terkait)
+  ? item.order_terkait.filter(
+      (value): value is string => typeof value === "string",
+    )
+  : [],
+    fpbbReference: undefined,
     status,
-    isDemoFallback: Boolean(matched && (!rawId || readNumber(item, "requiredTotal", "required_total", "kebutuhan_total", "total_kebutuhan") === undefined || readNumber(item, "availableStock", "available_stock", "stok_tersedia", "available_quantity") === undefined)),
+    isDemoFallback: false,
   };
 }

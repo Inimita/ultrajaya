@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
@@ -95,7 +95,9 @@ export function RequestStatusPill({ status }: { status: RequestStatus }) {
         ? styles.pillInfo
         : status === "Sudah dibuat RFQ"
           ? styles.pillSuccess
-          : styles.pillNeutral;
+          : status === "Tidak memenuhi syarat"
+            ? styles.pillDanger
+            : styles.pillNeutral;
   return <span className={`${styles.pill} ${cls}`}>{status}</span>;
 }
 
@@ -105,7 +107,9 @@ export function RfqStatusPill({ status }: { status: RfqStatus }) {
       ? styles.pillWarning
       : status === "Pemasok terpilih"
         ? styles.pillInfo
-        : styles.pillSuccess;
+        : status === "Tidak dipilih"
+          ? styles.pillNeutral
+          : styles.pillSuccess;
   return <span className={`${styles.pill} ${cls}`}>{status}</span>;
 }
 
@@ -210,39 +214,17 @@ export function SuppliersDrawer({
   );
 }
 
-const MATERIAL_CATALOG = [
-  {
-    id: "mat_fresh_milk",
-    name: "Fresh Milk (Susu Segar Mentah)",
-    unit: "L" as const,
-    availableStock: 40_000,
-    minimumStock: 50_000,
-  },
-  {
-    id: "mat_milk_powder",
-    name: "Milk Powder (Susu Bubuk Full Cream)",
-    unit: "kg" as const,
-    availableStock: 9_800,
-    minimumStock: 12_000,
-  },
-  {
-    id: "mat_cartons",
-    name: "Packaging Cartons (Karton Aseptik 250ml)",
-    unit: "pcs" as const,
-    availableStock: 1_200_000,
-    minimumStock: 1_500_000,
-  },
-];
-
 export function CreateRequestDrawer({
   open,
   onOpenChange,
   user,
   onCreateRequest,
+  materials,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   user: User;
+  materials: readonly { id: string; name: string; unit: "L" | "kg" | "pcs"; availableStock: number; minimumStock: number }[];
   onCreateRequest: (input: {
     materialId: string;
     materialName: string;
@@ -257,22 +239,34 @@ export function CreateRequestDrawer({
   }) => void;
 }) {
   const canCreate = can(user, "requests:write");
-  const [materialId, setMaterialId] = useState(MATERIAL_CATALOG[0].id);
+  const [materialId, setMaterialId] = useState(materials[0]?.id ?? "");
   const [quantityInput, setQuantityInput] = useState("25000");
   const [productionRef, setProductionRef] = useState("WO-261116-0192");
-  const [requiredDateLabel, setRequiredDateLabel] = useState("24 Nov 2026");
+  const [requiredDateLabel, setRequiredDateLabel] = useState("2026-12-17");
   const [priority, setPriority] = useState<RequestPriority>("Tinggi");
   const [purpose, setPurpose] = useState(
     "Kebutuhan bahan baku tambahan untuk jadwal produksi UHT pekan keempat November.",
   );
   const [error, setError] = useState<string | null>(null);
 
-  const selectedMat =
-    MATERIAL_CATALOG.find((m) => m.id === materialId) ?? MATERIAL_CATALOG[0];
+  useEffect(() => {
+    if (materials.length > 0 && !materials.some((item) => item.id === materialId)) {
+      setMaterialId(materials[0].id);
+    }
+  }, [materials, materialId]);
+
+  const selectedMat = materials.find((m) => m.id === materialId) ?? materials[0] ?? {
+    id: "", name: "Belum ada master bahan", unit: "pcs" as const,
+    availableStock: 0, minimumStock: 0,
+  };
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!canCreate) return;
+    if (!selectedMat.id) {
+      setError("Master bahan dari Supabase belum tersedia. Formulir tidak dapat disimpan.");
+      return;
+    }
     const qty = Number(quantityInput.replaceAll(/[^0-9]/g, ""));
     if (!Number.isFinite(qty) || qty <= 0) {
       setError("Masukkan kuantitas bahan baku yang valid.");
@@ -323,9 +317,9 @@ export function CreateRequestDrawer({
             <select
               value={materialId}
               onChange={(e) => setMaterialId(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
             >
-              {MATERIAL_CATALOG.map((m) => (
+              {materials.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name} (Stok: {formatQty(m.availableStock, m.unit)} / Min:{" "}
                   {formatQty(m.minimumStock, m.unit)})
@@ -340,7 +334,7 @@ export function CreateRequestDrawer({
               min={1}
               value={quantityInput}
               onChange={(e) => setQuantityInput(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
               required
             />
           </label>
@@ -350,7 +344,7 @@ export function CreateRequestDrawer({
               type="text"
               value={productionRef}
               onChange={(e) => setProductionRef(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
               required
             />
           </label>
@@ -360,7 +354,7 @@ export function CreateRequestDrawer({
               type="text"
               value={requiredDateLabel}
               onChange={(e) => setRequiredDateLabel(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
               required
             />
           </label>
@@ -369,7 +363,7 @@ export function CreateRequestDrawer({
             <select
               value={priority}
               onChange={(e) => setPriority(e.target.value as RequestPriority)}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
             >
               <option value="Mendesak">Mendesak</option>
               <option value="Tinggi">Tinggi</option>
@@ -381,7 +375,7 @@ export function CreateRequestDrawer({
             <textarea
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
               required
             />
           </label>
@@ -401,7 +395,7 @@ export function CreateRequestDrawer({
             <button
               type="submit"
               className={styles.primaryButton}
-              disabled={!canCreate}
+              disabled={!canCreate || materials.length === 0}
             >
               Simpan Permintaan (FPBB)
             </button>
@@ -646,15 +640,14 @@ export function CreateRfqDrawer({
   initialRequestId?: string;
   onCreateRfq: (input: {
     requestId: string;
-    dueDateLabel: string;
     invitedSupplierIds: string[];
   }) => void;
 }) {
   const canCreate = can(user, "rfqs:write");
+  const eligibleSuppliers = suppliers.filter((supplier) => supplier.qualificationStatus === "Terkualifikasi");
   const [selectedReqId, setSelectedReqId] = useState(
     initialRequestId || verifiedRequests[0]?.id || "",
   );
-  const [dueDateLabel, setDueDateLabel] = useState("20 Nov 2026");
 
   const activeReqId =
     verifiedRequests.some((r) => r.id === selectedReqId)
@@ -666,8 +659,7 @@ export function CreateRfqDrawer({
     if (!canCreate || !activeReqId) return;
     onCreateRfq({
       requestId: activeReqId,
-      dueDateLabel,
-      invitedSupplierIds: suppliers.slice(0, 2).map((s) => s.id),
+      invitedSupplierIds: eligibleSuppliers.slice(0, 2).map((s) => s.id),
     });
     onOpenChange(false);
   }
@@ -709,21 +701,15 @@ export function CreateRfqDrawer({
                 ))}
               </select>
             </label>
-            <label>
-              Batas Waktu Penawaran Pemasok
-              <input
-                type="text"
-                value={dueDateLabel}
-                onChange={(e) => setDueDateLabel(e.target.value)}
-                disabled={!canCreate}
-                required
-              />
-            </label>
+            {eligibleSuppliers.length === 0 && (
+              <div className={styles.drawerWarningAlert}>
+                Belum ada pemasok dengan status kualifikasi aktif di master pemasok Supabase.
+              </div>
+            )}
             <div className={styles.drawerSection}>
               <h3>Pemasok Diundang</h3>
               <p style={{ margin: 0, fontSize: 13, color: "#36476a" }}>
-                Undangan RFQ akan dikirimkan kepada pemasok terkualifikasi dalam
-                daftar vendor aktif Ultrajaya.
+                RFQ dibuat dan statusnya dicatat sebagai terkirim di BE. Pengiriman email atau dokumen ke pemasok belum terintegrasi.
               </p>
             </div>
             <div className={styles.drawerActions}>
@@ -737,7 +723,7 @@ export function CreateRfqDrawer({
               <button
                 type="submit"
                 className={styles.primaryButton}
-                disabled={!canCreate}
+                disabled={!canCreate || eligibleSuppliers.length === 0}
               >
                 Simpan &amp; Kirim RFQ
               </button>
@@ -767,7 +753,6 @@ export function RfqDetailDrawer({
     offer: {
       supplierId: string;
       unitPrice: number;
-      leadTimeDays: number;
       evaluationNotes: string;
     },
   ) => void;
@@ -778,17 +763,20 @@ export function RfqDetailDrawer({
   ) => void;
   onCreatePoFromRfq: (rfqId: string) => void;
 }) {
-  const [quoteSupplierId, setQuoteSupplierId] = useState("sup_kemasan_sentosa");
+  const [quoteSupplierId, setQuoteSupplierId] = useState(rfq?.supplierId ?? suppliers[0]?.id ?? "");
   const [quoteUnitPrice, setQuoteUnitPrice] = useState("124");
-  const [quoteLeadDays, setQuoteLeadDays] = useState("3");
   const [quoteNotes, setQuoteNotes] = useState(
-    "Kapasitas cetak tersedia, pengiriman 3 hari kerja, harga sedikit di atas PT Kemas Prima.",
+    "Penawaran harga pemasok telah diterima dan dicatat untuk evaluasi.",
   );
 
   const [chosenOfferId, setChosenOfferId] = useState<string>("");
   const [awardReason, setAwardReason] = useState(
-    "Dipilih berdasarkan kombinasi terbaik antara kualitas spesifikasi bahan baku, ketepatan waktu pengiriman (lead time), legalitas aktif, dan harga yang kompetitif.",
+    "Dipilih berdasarkan skor kualitas dan ketepatan pengiriman pemasok serta nilai penawaran yang tercatat.",
   );
+
+  useEffect(() => {
+    if (rfq?.supplierId) setQuoteSupplierId(rfq.supplierId);
+  }, [rfq?.id, rfq?.supplierId]);
 
   if (!rfq) return null;
 
@@ -893,7 +881,7 @@ export function RfqDetailDrawer({
                 <div className={styles.offerSpecsList}>
                   <div className={styles.offerSpecRow}>
                     <span>Lead Time Pengiriman</span>
-                    <strong>{offer.leadTimeDays} hari kerja</strong>
+                    <strong>{offer.leadTimeDays > 0 ? `${offer.leadTimeDays} hari kerja` : "Belum tersedia pada data BE"}</strong>
                   </div>
                   <div className={styles.offerSpecRow}>
                     <span>Termin Pembayaran</span>
@@ -946,7 +934,7 @@ export function RfqDetailDrawer({
                 <select
                   value={quoteSupplierId}
                   onChange={(e) => setQuoteSupplierId(e.target.value)}
-                  disabled={!canWriteRfq}
+                  disabled={!canWriteRfq || Boolean(rfq.supplierId)}
                 >
                   {suppliers.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -963,16 +951,6 @@ export function RfqDetailDrawer({
                     min={1}
                     value={quoteUnitPrice}
                     onChange={(e) => setQuoteUnitPrice(e.target.value)}
-                    disabled={!canWriteRfq}
-                  />
-                </label>
-                <label>
-                  Lead Time Pengiriman (Hari)
-                  <input
-                    type="number"
-                    min={1}
-                    value={quoteLeadDays}
-                    onChange={(e) => setQuoteLeadDays(e.target.value)}
                     disabled={!canWriteRfq}
                   />
                 </label>
@@ -999,11 +977,9 @@ export function RfqDetailDrawer({
                   disabled={!canWriteRfq}
                   onClick={() => {
                     const price = Math.max(1, Number(quoteUnitPrice) || 124);
-                    const lead = Math.max(1, Number(quoteLeadDays) || 3);
                     onRecordOffer(rfq.id, {
                       supplierId: quoteSupplierId,
                       unitPrice: price,
-                      leadTimeDays: lead,
                       evaluationNotes:
                         quoteNotes.trim() ||
                         "Penawaran masuk telah dicatat oleh Purchasing.",
@@ -1179,9 +1155,23 @@ export function CreatePoDrawer({
     "Franco Gudang Bandung RM",
   );
 
+  useEffect(() => {
+    if (!defaultRfq) return;
+    const selectedOffer = defaultRfq.offers.find((offer) => offer.isSelected) ?? defaultRfq.offers[0];
+    setRfqId(defaultRfq.id);
+    setMaterialName(defaultRfq.materialName);
+    setQuantityInput(String(defaultRfq.quantity));
+    setUnit(defaultRfq.unit);
+    if (selectedOffer) {
+      setSupplierId(selectedOffer.supplierId);
+      setUnitPriceInput(String(selectedOffer.unitPrice));
+      setPaymentTerms(selectedOffer.paymentTerms);
+    }
+  }, [defaultRfq?.id, winningOffer?.id]);
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!canCreate) return;
+    if (!canCreate || !rfqId || rfqsReadyForPo.length === 0) return;
     const qty = Math.max(1, Number(quantityInput) || 1);
     const price = Math.max(1, Number(unitPriceInput) || 1);
     onCreatePo({
@@ -1212,6 +1202,11 @@ export function CreatePoDrawer({
           </div>
         )}
         <form onSubmit={handleSubmit} className={styles.drawerForm}>
+          {rfqsReadyForPo.length === 0 && (
+            <div className={styles.drawerWarningAlert}>
+              Belum ada RFQ dengan pemasok terpilih. PO hanya dapat dibuat dari hasil pemilihan RFQ yang tersimpan di BE.
+            </div>
+          )}
           {rfqsReadyForPo.length > 0 && (
             <label>
               Referensi RFQ Terpilih
@@ -1241,7 +1236,6 @@ export function CreatePoDrawer({
                     {r.number} ({r.requestNumber}) — {r.materialName}
                   </option>
                 ))}
-                <option value="">Input manual berdasarkan kontrak</option>
               </select>
             </label>
           )}
@@ -1250,7 +1244,7 @@ export function CreatePoDrawer({
             <select
               value={supplierId}
               onChange={(e) => setSupplierId(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || Boolean(rfqId)}
             >
               {suppliers.map((s) => (
                 <option key={s.id} value={s.id}>
@@ -1265,7 +1259,7 @@ export function CreatePoDrawer({
               type="text"
               value={materialName}
               onChange={(e) => setMaterialName(e.target.value)}
-              disabled={!canCreate}
+              disabled={!canCreate || Boolean(rfqId)}
               required
             />
           </label>
@@ -1277,7 +1271,7 @@ export function CreatePoDrawer({
                 min={1}
                 value={quantityInput}
                 onChange={(e) => setQuantityInput(e.target.value)}
-                disabled={!canCreate}
+                disabled={!canCreate || Boolean(rfqId)}
                 required
               />
             </label>
@@ -1326,7 +1320,7 @@ export function CreatePoDrawer({
             <button
               type="submit"
               className={styles.primaryButton}
-              disabled={!canCreate}
+              disabled={!canCreate || rfqsReadyForPo.length === 0 || !rfqId}
             >
               Simpan &amp; Ajukan Persetujuan PO
             </button>
@@ -1608,7 +1602,7 @@ export function PoDetailDrawer({
                   onOpenChange(false);
                 }}
               >
-                Kirim PO ke Pemasok
+                Catat PO Dikirim
               </button>
             </div>
           </>
@@ -1644,9 +1638,7 @@ export function RecordReceiptDrawer({
   onRecordReceipt: (input: {
     poId: string;
     receivedQty: number;
-    deliveryNoteNumber: string;
-    batchNumber: string;
-    storageLocation: string;
+    note: string;
   }) => void;
 }) {
   const canReceive = can(user, "receipts:write");
@@ -1654,13 +1646,7 @@ export function RecordReceiptDrawer({
     eligibleOrders[0]?.id ?? "",
   );
   const [receivedQtyInput, setReceivedQtyInput] = useState("2000");
-  const [deliveryNoteNumber, setDeliveryNoteNumber] = useState(
-    "SJ-VENDOR-261116-01",
-  );
-  const [batchNumber, setBatchNumber] = useState("BATCH-261116-A");
-  const [storageLocation, setStorageLocation] = useState(
-    "Bandung RM / Dermaga Karantina QC",
-  );
+  const [receiptNote, setReceiptNote] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const activePo =
@@ -1685,9 +1671,7 @@ export function RecordReceiptDrawer({
     onRecordReceipt({
       poId: activePo.id,
       receivedQty: qty,
-      deliveryNoteNumber: deliveryNoteNumber.trim() || "SJ-261116",
-      batchNumber: batchNumber.trim() || "BATCH-261116",
-      storageLocation: storageLocation.trim() || "Bandung RM",
+      note: receiptNote.trim(),
     });
     onOpenChange(false);
   }
@@ -1745,52 +1729,27 @@ export function RecordReceiptDrawer({
                 </div>
               </div>
             )}
-            <div className={styles.metaGrid}>
-              <label>
-                Kuantitas Fisik Diterima ({firstLine?.unit ?? "unit"})
-                <input
-                  type="number"
-                  min={1}
-                  max={firstLine?.quantity}
-                  value={receivedQtyInput}
-                  onChange={(e) => setReceivedQtyInput(e.target.value)}
-                  disabled={!canReceive}
-                  required
-                />
-              </label>
-              <label>
-                Nomor Surat Jalan Pemasok
-                <input
-                  type="text"
-                  value={deliveryNoteNumber}
-                  onChange={(e) => setDeliveryNoteNumber(e.target.value)}
-                  disabled={!canReceive}
-                  required
-                />
-              </label>
-            </div>
-            <div className={styles.metaGrid}>
-              <label>
-                Nomor Batch / Lot
-                <input
-                  type="text"
-                  value={batchNumber}
-                  onChange={(e) => setBatchNumber(e.target.value)}
-                  disabled={!canReceive}
-                  required
-                />
-              </label>
-              <label>
-                Lokasi Penyimpanan Sementara
-                <input
-                  type="text"
-                  value={storageLocation}
-                  onChange={(e) => setStorageLocation(e.target.value)}
-                  disabled={!canReceive}
-                  required
-                />
-              </label>
-            </div>
+            <label>
+              Kuantitas Fisik Diterima ({firstLine?.unit ?? "unit"})
+              <input
+                type="number"
+                min={1}
+                max={firstLine?.quantity}
+                value={receivedQtyInput}
+                onChange={(e) => setReceivedQtyInput(e.target.value)}
+                disabled={!canReceive}
+                required
+              />
+            </label>
+            <label>
+              Catatan Selisih Penerimaan (opsional)
+              <textarea
+                value={receiptNote}
+                onChange={(e) => setReceiptNote(e.target.value)}
+                disabled={!canReceive}
+                placeholder="Isi jika ada selisih atau catatan penerimaan."
+              />
+            </label>
             {error && (
               <p className="field-error" role="alert">
                 {error}
@@ -2009,7 +1968,7 @@ export function ReceiptDetailDrawer({
       onOpenChange={onOpenChange}
       wide
       title={`${receipt.number} — ${receipt.supplierName}`}
-      description={`Referensi ${receipt.poNumber} · Surat Jalan ${receipt.deliveryNoteNumber} · Tanggal ${receipt.dateLabel}`}
+      description={`Referensi ${receipt.poNumber} · Tanggal ${receipt.dateLabel}`}
     >
       <div className={styles.drawerStack}>
         <div className={styles.drawerSection}>
@@ -2032,7 +1991,7 @@ export function ReceiptDetailDrawer({
             </div>
             <div className={styles.metaItem}>
               <span>Surat Jalan Vendor</span>
-              <strong>{receipt.deliveryNoteNumber}</strong>
+              <strong>—</strong>
             </div>
             <div className={styles.metaItem}>
               <span>Gudang Penerima</span>
@@ -2080,7 +2039,7 @@ export function ReceiptDetailDrawer({
                     <td>
                       <strong>{line.materialName}</strong>
                       <span className={styles.cellSub}>
-                        Batch {line.batchNumber} · {line.storageLocation}
+                        Batch dan lokasi penyimpanan belum tersedia pada skema BE.
                       </span>
                       {line.holdReason && (
                         <span

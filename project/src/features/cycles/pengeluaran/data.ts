@@ -16,12 +16,14 @@ export type RequestStatus =
   | "Menunggu verifikasi"
   | "Terverifikasi"
   | "Sudah dibuat RFQ"
-  | "Stok mencukupi";
+  | "Stok mencukupi"
+  | "Tidak memenuhi syarat";
 
 export type RfqStatus =
   | "Menunggu penawaran"
   | "Perlu evaluasi"
   | "Pemasok terpilih"
+  | "Tidak dipilih"
   | "PO diterbitkan";
 
 export type PoStatus =
@@ -145,6 +147,8 @@ export interface VendorOffer {
 
 export interface RfqRecord {
   id: string;
+  supplierId?: string;
+  supplierName?: string;
   number: string;
   requestId: string;
   requestNumber: string;
@@ -267,6 +271,7 @@ export interface VendorInvoiceRecord {
   grnNumber: string;
   issuedDateLabel: string;
   dueDateLabel: string;
+  dueDateIso?: string;
   agingBucket: AgingBucketKey;
   daysFromDue: number; // positive = overdue days, negative = days until due
   totalAmount: number;
@@ -1951,7 +1956,7 @@ export function computePayablesSnapshot(
     label: meta.label,
     totalOpenPayables,
     overduePayables,
-    paymentsThisMonth: meta.paymentsThisMonthBase + extraPaidThisSession,
+    paymentsThisMonth: extraPaidThisSession,
     aging,
     priorities,
   };
@@ -1965,6 +1970,7 @@ export function actionLabelForRequest(status: RequestStatus): string | null {
       return "Buat RFQ";
     case "Sudah dibuat RFQ":
     case "Stok mencukupi":
+    case "Tidak memenuhi syarat":
       return null;
   }
 }
@@ -1977,6 +1983,7 @@ export function actionLabelForRfq(status: RfqStatus): string | null {
       return "Evaluasi penawaran";
     case "Pemasok terpilih":
       return "Buat PO";
+    case "Tidak dipilih":
     case "PO diterbitkan":
       return null;
   }

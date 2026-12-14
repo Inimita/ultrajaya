@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle, Check, Clock3, X } from "lucide-react";
 import type { User } from "@/shared/contracts/auth";
@@ -141,6 +141,7 @@ export function ProductionOrderDetailDrawer({
   user,
   onReviewMaterials,
   onReleaseOrder,
+  onConfirmMaterials,
   onOpenBatch,
 }: {
   order: ProductionOrderRecord | null;
@@ -149,6 +150,7 @@ export function ProductionOrderDetailDrawer({
   onReviewMaterials: (orderId: string, note: string) => void;
   onReleaseOrder: (orderId: string) => void;
   onOpenBatch: (batchNumber: string) => void;
+  onConfirmMaterials: (orderId: string) => void;
 }) {
   const [reviewNote, setReviewNote] = useState(
     "Kebutuhan kekurangan bahan telah diverifikasi; pengajuan FPBB diteruskan ke Gudang RM & Purchasing.",
@@ -156,8 +158,8 @@ export function ProductionOrderDetailDrawer({
 
   if (!order) return null;
 
-  const canReviewMaterials = can(user, "production_orders:write");
-  const canReleaseOrder = can(user, "production_orders:write");
+const canReviewMaterials = can(user, "ppic:manage");
+const canReleaseOrder = can(user, "production_orders:write");
 
   const hasShortage = order.materials.some((m) => m.shortQty > 0);
 
@@ -365,18 +367,41 @@ export function ProductionOrderDetailDrawer({
           </>
         )}
 
-        {(order.status === "Dirilis ke produksi" ||
-          order.status === "Menunggu bahan (FPBB)") && (
-          <div className={styles.drawerActions}>
-            <button
-              type="button"
-              className={styles.secondaryButton}
-              onClick={() => onOpenChange(false)}
-            >
-              Tutup
-            </button>
-          </div>
-        )}
+{order.status === "Menunggu bahan (FPBB)" && (
+  <div className={styles.drawerActions}>
+    <button
+      type="button"
+      className={styles.secondaryButton}
+      onClick={() => onOpenChange(false)}
+    >
+      Tutup
+    </button>
+
+    <button
+      type="button"
+      className={styles.primaryButton}
+      disabled={!can(user, "ppic:manage")}
+      onClick={() => {
+        onConfirmMaterials(order.id);
+        onOpenChange(false);
+      }}
+    >
+      Konfirmasi Ketersediaan Bahan
+    </button>
+  </div>
+)}
+
+{order.status === "Dirilis ke produksi" && (
+  <div className={styles.drawerActions}>
+    <button
+      type="button"
+      className={styles.secondaryButton}
+      onClick={() => onOpenChange(false)}
+    >
+      Tutup
+    </button>
+  </div>
+)}
       </div>
     </DrawerShell>
   );
@@ -970,15 +995,30 @@ export function HppBatchDrawer({
   onOpenChange,
   user,
   onReviewHpp,
+  onSaveHppCosts,
 }: {
   batch: ProductionBatchRecord | null;
   onOpenChange: (open: boolean) => void;
   user: User;
   onReviewHpp: (batchId: string, controllerNote: string) => void;
+  onSaveHppCosts: (
+    batchId: string,
+    costs: { material_cost: number; labor_cost: number; overhead_cost: number },
+  ) => void;
 }) {
   const [noteInput, setNoteInput] = useState(
     "Komponen biaya bahan baku, tenaga kerja langsung, dan overhead pabrik telah diperiksa dan dinyatakan wajar sesuai standar akuntansi biaya.",
   );
+  const [materialCostInput, setMaterialCostInput] = useState("0");
+  const [laborCostInput, setLaborCostInput] = useState("0");
+  const [overheadCostInput, setOverheadCostInput] = useState("0");
+
+  useEffect(() => {
+    if (!batch) return;
+    setMaterialCostInput(String(batch.materialCost));
+    setLaborCostInput(String(batch.laborCost));
+    setOverheadCostInput(String(batch.overheadCost));
+  }, [batch?.id, batch?.materialCost, batch?.laborCost, batch?.overheadCost]);
 
   if (!batch) return null;
 
@@ -1087,6 +1127,73 @@ export function HppBatchDrawer({
             <strong>Catatan Evaluasi Biaya:</strong> {batch.hppControllerNote}
           </p>
         </div>
+
+        {batch.actualQty > 0 && batch.hppAuditStatus !== "Terverifikasi Audit" && (
+          <div className={styles.drawerSection}>
+            <h3>Input Komponen Biaya oleh Finance</h3>
+            <p className={styles.drawerNotice}>
+              Masukkan biaya aktual untuk batch ini. HPP per karton dihitung otomatis
+              dari total biaya dibagi kuantitas hasil produksi.
+            </p>
+            <div className={styles.drawerForm}>
+              <label>
+                Biaya bahan baku &amp; kemasan (Rp)
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={materialCostInput}
+                  onChange={(e) => setMaterialCostInput(e.target.value)}
+                  disabled={!canReviewHpp}
+                />
+              </label>
+              <label>
+                Biaya tenaga kerja langsung (Rp)
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={laborCostInput}
+                  onChange={(e) => setLaborCostInput(e.target.value)}
+                  disabled={!canReviewHpp}
+                />
+              </label>
+              <label>
+                Biaya overhead pabrik (Rp)
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={overheadCostInput}
+                  onChange={(e) => setOverheadCostInput(e.target.value)}
+                  disabled={!canReviewHpp}
+                />
+              </label>
+              <div className={styles.drawerActions}>
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  disabled={
+                    !canReviewHpp ||
+                    [materialCostInput, laborCostInput, overheadCostInput].some(
+                      (value) => value.trim() === "" || !Number.isFinite(Number(value)) || Number(value) < 0,
+                    ) ||
+                    Number(materialCostInput) + Number(laborCostInput) + Number(overheadCostInput) <= 0
+                  }
+                  onClick={() =>
+                    onSaveHppCosts(batch.id, {
+                      material_cost: Number(materialCostInput),
+                      labor_cost: Number(laborCostInput),
+                      overhead_cost: Number(overheadCostInput),
+                    })
+                  }
+                >
+                  Simpan Komponen Biaya
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {missingProductionResult && (
           <div className={styles.drawerNotice} role="status">
