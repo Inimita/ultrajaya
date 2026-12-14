@@ -8,8 +8,18 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 <!-- END:nextjs-agent-rules -->
 
-## UltraOps project entry point
+## UltraOps foundation
 
-All application code and commands belong in `project/`. Preserve `mynotes/` and its visual references.
-Before changing the application, read `project/docs/PROJECT_CONTRACT.md`, `project/docs/DESIGN_SYSTEM.md` and `project/docs/handoffs/agent-1.md`. Respect module ownership and coordinate shared-contract/migration changes through Agent 6.
-For all web browsing, use the gstack `/browse` skill. Never use `mcp__claude-in-chrome__*`. Invoke tools through native tool calls, not XML in chat.
+Read docs/PROJECT_CONTRACT.md, docs/DESIGN_SYSTEM.md and docs/handoffs/agent-1.md before editing. Follow their route, permission, fixture and migration ownership boundaries. Application commands run in this directory (`project/`). Original references are in ../mynotes/layout-images/.
+
+## Current deployed architecture
+
+Read docs/BACKEND_HANDOFF.md and docs/handoffs/final-frontend.md first. The application is database-independent and uses five roles with cycle/duty assignments. The previous SQLite implementation is archived outside this application under ../archive/sqlite/ and excluded from deployment. Do not restore historical seed/migration commands or old roles into the active frontend.
+
+<!-- BEGIN:nextjs-agent-upgrade -->
+
+## Next.js upgrade reminders
+
+Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
+
+<!-- END:nextjs-agent-upgrade -->

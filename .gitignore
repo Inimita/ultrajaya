@@ -1,7 +1,8 @@
-.gstack/
-.env*
-!.env.example
 node_modules/
 .next/
+.env*
+.env.local*
+!.env.example
 *.tsbuildinfo
-.vercel
+data/
+.gstack/
