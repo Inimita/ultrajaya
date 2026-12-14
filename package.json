@@ -1,0 +1,13 @@
+{
+  "name": "ultrajaya-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix project run dev",
+    "build": "npm --prefix project run build",
+    "start": "npm --prefix project run start",
+    "lint": "npm --prefix project run lint",
+    "typecheck": "npm --prefix project run typecheck",
+    "test": "npm --prefix project run test"
+  }
+}
